@@ -61,10 +61,12 @@ def dashboard(ctx: Context):
         space = ("⚠️ " if storage.low(False) else "") + storage.description
     except OSError:
         space = "Не удалось проверить свободное место"
+    failures = ctx.inbox.failures()
+    incoming = f"Изолировано за 7 дней — {failures}\n" if failures else ""
     return (
         f"\n\nПользователей — {count}\nЖдут ответа — {open_count}\n"
         f"Ошибок доставки вне рассылок — {failed}\n"
-        f"Последний снимок — {last_backup}\n{space}{version}"
+        f"{incoming}Последний снимок — {last_backup}\n{space}{version}"
     )
 
 

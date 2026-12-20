@@ -145,9 +145,20 @@ class Publications:
         status = "draft" if due is None else "scheduled"
         self.db.execute("UPDATE posts SET status=?,due=? WHERE id=?", (status, due, number))
 
-    def pending(self, now):
+    def due_numbers(self, now):
+        return [
+            r[0]
+            for r in self.db.execute(
+                "SELECT id FROM posts WHERE status='scheduled' AND due<=? ORDER BY due,id", (now,)
+            )
+        ]
+
+    def pending(self, now, number=None):
         rows = self.db.execute(
-            SELECT_POST + " WHERE p.status='scheduled' AND p.due<=? ORDER BY p.due,p.id", (now,)
+            SELECT_POST
+            + """ WHERE p.status='scheduled' AND p.due<=?
+                AND (? IS NULL OR p.id=?) ORDER BY p.due,p.id""",
+            (now, number, number),
         )
         return [post(row) for row in rows]
 

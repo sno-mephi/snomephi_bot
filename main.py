@@ -21,9 +21,9 @@ from sno.sqlite.database import backup, connect, initialize, set_value, setting
 from sno.storage import measure
 from sno.telegram.api import NETWORK_ERRORS
 from sno.telegram.commands import CommandMenus
-from sno.telegram.delivery import sender
+from sno.telegram.delivery import scheduler, sender
+from sno.telegram.incoming import WORKERS, Incoming
 from sno.telegram.storage import check_storage
-from sno.telegram.updates import Receiver
 
 logger = logging.getLogger(__name__)
 
@@ -49,28 +49,26 @@ async def snapshots(db, directory, receiver, stop):
         await pause(stop, 300)
 
 
-async def poll(receiver: Receiver, bot: Bot, stop: asyncio.Event):
-    failures = 0
+async def supervise(stop: asyncio.Event, work, *args):
+    """Restart only the failed loop. Never log Telegram payloads, tokens or exception messages."""
+    delay = 1
     while not stop.is_set():
+        started = time.monotonic()
         try:
-            updates = await bot.get_updates(
-                offset=receiver.offset(),
-                timeout=15,
-                limit=30,
-                allowed_updates=["message", "callback_query"],
-                request_timeout=40,
+            await work(*args, stop)
+            return
+        except Exception as exc:  # noqa: BLE001 - supervise one independent background loop
+            if time.monotonic() - started > 60:
+                delay = 1
+            delay = min(30, delay * 2)
+            wait = max(delay, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else delay
+            logger.error(
+                "%s failed: %s. Retry in %ss",
+                work.__qualname__,
+                getattr(exc, "sqlite_errorname", type(exc).__name__),
+                wait,
             )
-            for update in updates:
-                if stop.is_set():
-                    break
-                await receiver.receive(bot, update)
-            set_value(receiver.db, "poll", int(time.time()))
-            failures = 0
-        except (*NETWORK_ERRORS, sqlite3.Error, OSError) as exc:
-            failures += 1
-            logger.error("Poll failed: %s", getattr(exc, "sqlite_errorname", type(exc).__name__))
-            delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else min(30, 2 ** min(failures, 5))
-            await pause(stop, delay)
+            await pause(stop, wait)
 
 
 async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int):
@@ -82,6 +80,8 @@ async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int
         raise ValueError("Bot is not a member of the configured team")
     with contextlib.closing(connect(directory / "sno.sqlite")) as db:
         initialize(db, me.id, team)
+        # Keep a competing writer from blocking the entire asyncio event loop for 30 seconds.
+        db.execute("PRAGMA busy_timeout=250")
         receiver = VersionedReceiver(
             db, team, admins, me.username or "", directory, owner, os.getenv("OWNER_CONTACT", "")
         )
@@ -92,14 +92,18 @@ async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int
         logger.info(
             "@%s started with aiogram long polling (%s)", me.username, "modern" if migrated(db) else "legacy"
         )
+        incoming = Incoming(receiver)
         async with asyncio.TaskGroup() as group:
             if receiver.migration:
-                group.create_task(receiver.migration.run(stop))
-                group.create_task(receiver.timers(stop))
-            group.create_task(menus.run(bot, stop))
-            group.create_task(sender(db, bot, team, stop))
-            group.create_task(snapshots(db, directory, receiver, stop))
-            group.create_task(poll(receiver, bot, stop))
+                group.create_task(supervise(stop, receiver.migration.run))
+                group.create_task(supervise(stop, receiver.timers))
+            group.create_task(supervise(stop, menus.run, bot))
+            group.create_task(supervise(stop, sender, db, bot, team))
+            group.create_task(supervise(stop, scheduler, db))
+            group.create_task(supervise(stop, snapshots, db, directory, receiver))
+            group.create_task(supervise(stop, incoming.poll, bot))
+            for _ in range(WORKERS):
+                group.create_task(supervise(stop, incoming.work, bot))
 
 
 async def main():

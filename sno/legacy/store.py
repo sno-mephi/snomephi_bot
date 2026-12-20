@@ -107,7 +107,7 @@ class Collections:
                 self.revision += 1
 
     def flush(self):
-        # The journal is committed with the poll offset and outgoing messages first.
+        # The journal is committed with the inbox acknowledgement and outgoing messages first.
         for row in self.db.execute("SELECT name,body FROM legacy_json WHERE pending=1").fetchall():
             replace(self.files[row["name"]], row["body"])
             self.db.execute("UPDATE legacy_json SET pending=0 WHERE name=?", (row["name"],))

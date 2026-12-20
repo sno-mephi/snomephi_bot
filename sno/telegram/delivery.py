@@ -35,7 +35,7 @@ def now():
 def rejected(db, job, team, error):
     retry = error.retry_after if isinstance(error, TelegramRetryAfter) else 0
     temporary = isinstance(error, (TelegramNetworkError, TelegramServerError, OSError, ClientError))
-    again = retry or (temporary and job["attempts"] < 10)
+    again = (retry or temporary) and job["attempts"] < 10
     delay = max(retry, min(1800, 2 ** min(job["attempts"] + 1, 11)))
     status = "ready" if again else "failed"
     code = 403 if isinstance(error, TelegramForbiddenError) else type(error).__name__
@@ -60,14 +60,27 @@ def rejected(db, job, team, error):
             )
 
 
+async def record_delivery(save, *args):
+    """After Telegram accepted the message, retry the local write without resending it."""
+    delay = 0.1
+    while True:
+        try:
+            save(*args)
+            return
+        except sqlite3.OperationalError as exc:
+            logger.error("Cannot persist delivery: %s", getattr(exc, "sqlite_errorname", "OperationalError"))
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 5)
+
+
 async def deliver(db, bot: Bot, job, team):
     chat = job["chat"]
     outbox = Outbox(db)
     if job["post"] and not outbox.subscribed(job["post"], chat):
         outbox.skip(job["id"])
         return
-    params = json.loads(job["payload"])
     try:
+        params = json.loads(job["payload"])
         if job["method"] == "screen":
             message_id = await show(bot, outbox, chat, params)
         elif job["method"] == "export":
@@ -80,7 +93,7 @@ async def deliver(db, bot: Bot, job, team):
                 rejected(db, job, team, exc)
                 return
             if resume is not None:
-                outbox.continue_export(job["id"], params, resume)
+                await record_delivery(outbox.continue_export, job["id"], params, resume)
                 return
         elif job["method"] == "history":
             message_id = await show_history(bot, outbox, chat, job["ticket"], params)
@@ -93,25 +106,53 @@ async def deliver(db, bot: Bot, job, team):
             message_id = params.get("message_id") if isinstance(result, bool) else result.message_id
     except NETWORK_ERRORS as exc:
         if isinstance(exc, TelegramBadRequest) and "message is not modified" in exc.message.lower():
-            outbox.complete(job["id"], params.get("message_id"))
+            await record_delivery(outbox.complete, job["id"], params.get("message_id"))
             return
         rejected(db, job, team, exc)
         return
-    outbox.complete(job["id"], message_id)
+    except sqlite3.Error:
+        raise
+    except Exception as exc:  # noqa: BLE001 - malformed jobs must not stall unrelated deliveries
+        logger.error("Delivery %s invalid: %s", job["id"], type(exc).__name__)
+        outbox.reject(job, "failed", now(), type(exc).__name__)
+        return
+    await record_delivery(outbox.complete, job["id"], message_id)
+
+
+async def scheduler(db, stop: asyncio.Event):
+    publications = Publications(db)
+    outbox = Outbox(db)
+    retry_at = {}
+    while not stop.is_set():
+        if migrated(db):
+            for number in publications.due_numbers(now()):
+                if retry_at.get(number, 0) > now():
+                    continue
+                try:
+                    with transaction(db):
+                        publish_due(publications, outbox, now(), scheduled_id=number)
+                except (
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    IndexError,
+                    StopIteration,
+                    Unavailable,
+                    sqlite3.IntegrityError,
+                ) as exc:
+                    logger.error("Cannot schedule post %s: %s", number, type(exc).__name__)
+                    retry_at[number] = now() + 300
+                else:
+                    retry_at.pop(number, None)
+                await asyncio.sleep(0)
+        await asyncio.sleep(1)
 
 
 async def sender(db, bot: Bot, team: int, stop: asyncio.Event):
-    publications = Publications(db)
     outbox = Outbox(db)
     next_send = {}
-    last_check = 0
     while not stop.is_set():
         try:
-            if now() > last_check:
-                last_check = now()
-                if migrated(db) and publications.pending(now()):
-                    with transaction(db):
-                        publish_due(publications, outbox, now())
             jobs = outbox.ready(now())
             job = next((j for j in jobs if next_send.get(j["chat"], 0) <= time.monotonic()), None)
             if job is None:

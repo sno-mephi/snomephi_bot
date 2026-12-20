@@ -34,7 +34,8 @@ from sno.sqlite.publications import Publications
 from sno.storage import GIB, Storage, measure
 from sno.telegram.commands import CommandMenus
 from sno.telegram.context import publish_due
-from sno.telegram.delivery import deliver, now
+from sno.telegram.delivery import deliver, now, scheduler
+from sno.telegram.incoming import FetchUpdates, Incoming, chat_id
 from sno.telegram.storage import check_storage
 from sno.telegram.updates import Receiver
 
@@ -105,7 +106,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     def one(self, sql, *params):
         return self.db.execute(sql, params).fetchone()
 
-    async def update(self, content, user=STUDENT, chat=None, ref=None, source=None):
+    def raw_update(self, content, user=STUDENT, chat=None, ref=None, source=None):
         self.seq += 1
         actor = {
             "id": user,
@@ -134,6 +135,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         else:
             message.update({"text": content} if isinstance(content, str) else content)
             update["message"] = message
+        return update
+
+    async def update(self, content, user=STUDENT, chat=None, ref=None, source=None):
+        update = self.raw_update(content, user, chat, ref, source)
+        self.receiver.inbox.store([(chat_id(update), update)], now())
         parsed = Update.model_validate(update, context={"bot": self.api})
         await self.receiver.receive(self.api, parsed)
         return parsed
@@ -152,6 +158,244 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def flush(self):
         for job in self.db.execute("SELECT * FROM queue WHERE status='ready' ORDER BY id").fetchall():
             await deliver(self.db, self.api, job, TEAM)
+
+    async def test_poll_accepts_batch_before_validation_and_quarantines_only_bad_message(self):
+        worker = Incoming(self.receiver)
+        bad = self.raw_update("Закрытый текст")
+        del bad["message"]["message_id"]
+        private = self.raw_update(":toggle:2")
+        other = self.raw_update(":toggle:3", 33)
+        stop = asyncio.Event()
+
+        async def fetch(request, request_timeout):
+            self.assertIsInstance(request, FetchUpdates)
+            self.assertEqual(request.offset, 0)
+            stop.set()
+            body = json.dumps({"ok": True, "result": [bad, private, other]})
+            return self.api.session.check_response(self.api, request, 200, body).result
+
+        await worker.poll(fetch, stop)
+        self.assertEqual(self.receiver.inbox.offset(now()), 4)
+        self.assertEqual(self.one("SELECT count(*) FROM incoming")[0], 3)
+        await worker.step(self.api)
+        await worker.step(self.api)
+        self.assertEqual(tuple(self.one("SELECT * FROM subscriptions")), (33, 3))
+        self.assertFalse(await worker.step(self.api))
+        for attempt in (2, 3, 4):
+            due = self.one("SELECT due FROM incoming WHERE update_id=1")[0]
+            with patch("sno.telegram.incoming.time.time", return_value=due):
+                self.assertTrue(await worker.step(self.api))
+                self.assertEqual(self.one("SELECT attempts FROM incoming WHERE update_id=1")[0], attempt)
+        self.assertEqual(worker.inbox.failures(), 1)
+        self.assertTrue(await worker.step(self.api))
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions")[0], 2)
+        alert = self.one("SELECT payload FROM queue WHERE chat=?", ADMIN)[0]
+        self.assertIn("ValidationError", alert)
+        self.assertNotIn("Закрытый текст", alert)
+        self.assertIn(
+            "повторите",
+            self.one("SELECT payload FROM queue WHERE chat=? AND method='sendMessage'", STUDENT)[0],
+        )
+        worker.inbox.store([(STUDENT, bad), (STUDENT, private)], now())
+        self.assertFalse(await worker.step(self.api))
+        worker.inbox.store([], due + 7 * 86400)
+        self.assertFalse(self.one("SELECT 1 FROM incoming"))
+
+    async def test_ingress_storage_error_and_restart_before_effects(self):
+        item = self.raw_update(":toggle:2")
+        other = self.raw_update(":toggle:1", 33)
+        batch = [(STUDENT, item), (33, other)]
+        self.db.execute("""CREATE TRIGGER stop_batch BEFORE INSERT ON incoming WHEN NEW.update_id=2
+                         BEGIN SELECT RAISE(ABORT,'offline'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.receiver.inbox.store(batch, now())
+        self.assertEqual(self.receiver.inbox.offset(now()), 0)
+        self.assertFalse(self.one("SELECT * FROM incoming"))
+        self.db.execute("DROP TRIGGER stop_batch")
+        self.receiver.inbox.store(batch, now())
+        self.receiver.inbox.store(batch, now())
+        db = connect(restore(backup(self.directory), self.directory / "restored"))
+        self.addCleanup(db.close)
+        worker = Incoming(Receiver(db, TEAM, {ADMIN}, "demo"))
+        for _ in range(2):
+            self.assertTrue(await worker.step(self.api))
+        self.assertFalse(await worker.step(self.api))
+        self.assertEqual(dict(db.execute("SELECT person,topic FROM subscriptions")), {STUDENT: 2, 33: 1})
+        self.assertEqual(worker.inbox.offset(now()), 3)
+
+    async def test_effects_and_ack_rollback_together_then_retry_once(self):
+        item = self.raw_update(":toggle:2")
+        inbox = self.receiver.inbox
+        inbox.store([(STUDENT, item)], now())
+        self.db.execute("""CREATE TRIGGER stop_ack BEFORE DELETE ON incoming
+            BEGIN SELECT RAISE(ABORT,'forced failure'); END""")
+        await Incoming(self.receiver).step(self.api)
+        self.assertFalse(self.one("SELECT * FROM subscriptions"))
+        self.assertFalse(self.one("SELECT * FROM queue"))
+        self.db.execute("DROP TRIGGER stop_ack")
+        worker = Incoming(Receiver(self.db, TEAM, {ADMIN}, "demo"))
+        self.assertFalse(await worker.step(self.api))
+        due = self.one("SELECT due FROM incoming")[0]
+        with patch("sno.telegram.incoming.time.time", return_value=due):
+            self.api.failure = RuntimeError("callback acknowledgement failed after commit")
+            await worker.step(self.api)
+        self.assertEqual(self.one("SELECT topic FROM subscriptions")[0], 2)
+        self.assertFalse(self.one("SELECT * FROM incoming"))
+        self.assertEqual(self.one("SELECT count(*) FROM queue")[0], 1)
+
+    async def test_concurrent_file_download_preserves_order_without_blocking_another_chat(self):
+        worker = Incoming(self.receiver)
+        items = [self.raw_update(DOC), self.raw_update(":toggle:1"), self.raw_update(":toggle:2", 33)]
+        worker.inbox.store([(chat_id(item), item) for item in items], now())
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def download(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return b"fixture"
+
+        with patch("sno.telegram.updates.download", download):
+            task = asyncio.create_task(worker.step(self.api))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertFalse(self.db.in_transaction)
+                self.assertTrue(await worker.step(self.api))
+                self.assertEqual(tuple(self.one("SELECT * FROM subscriptions")), (33, 2))
+                self.assertFalse(await worker.step(self.api))
+            finally:
+                release.set()
+                await task
+        self.assertTrue(await worker.step(self.api))
+        self.assertFalse(self.one("SELECT * FROM incoming"))
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 1)
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions")[0], 2)
+
+    async def test_cancelled_worker_releases_reservation_and_honors_retry_after(self):
+        item = self.raw_update(DOC)
+        worker = Incoming(self.receiver)
+        worker.inbox.store([(STUDENT, item)], now())
+        with (
+            patch("sno.telegram.updates.download", side_effect=asyncio.CancelledError),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await worker.step(self.api)
+        self.assertFalse(worker.busy)
+        self.assertEqual(self.one("SELECT attempts FROM incoming")[0], 0)
+        limit = TelegramRetryAfter(SendMessage(chat_id=STUDENT, text="x"), "flood control", 90)
+        start = now()
+        with patch("sno.telegram.updates.download", side_effect=limit):
+            await worker.step(self.api)
+        self.assertGreaterEqual(self.one("SELECT due FROM incoming")[0], start + 90)
+        self.assertFalse(await worker.step(self.api))
+
+    async def test_malformed_delivery_and_scheduled_post_do_not_block_other_jobs(self):
+        outbox = Outbox(self.db)
+        outbox.enqueue(STUDENT, "unknown", {})
+        outbox.enqueue(STUDENT, "sendMessage", {"text": "Доставлено"})
+        await deliver(self.db, self.api, outbox.ready(now())[0], TEAM)
+        self.assertEqual(self.one("SELECT status FROM queue WHERE id=1")[0], "failed")
+        await deliver(self.db, self.api, outbox.ready(now())[0], TEAM)
+        self.assertEqual(self.api.calls("sendMessage")[-1]["text"], "Доставлено")
+        self.db.execute("INSERT INTO meta VALUES('migration','done')")
+        posts = Publications(self.db)
+        for i in range(2):
+            number = posts.create(ADMIN, {"text": "Афиша"}, None)
+            posts.schedule(number, now() - 1)
+        self.db.execute("UPDATE posts SET payload='malformed' WHERE id=1")
+        stop = asyncio.Event()
+        task = asyncio.create_task(scheduler(self.db, stop))
+        try:
+            async with asyncio.timeout(2):
+                while posts.get(2).status != "sent":
+                    await asyncio.sleep(0.01)
+            self.assertEqual(self.one("SELECT status FROM posts WHERE id=1")[0], "scheduled")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_external_writer_blocks_ack_not_a_second_telegram_send(self):
+        outbox = Outbox(self.db)
+        outbox.enqueue(STUDENT, "sendMessage", {"text": "Доставить ровно одну копию"})
+        self.db.execute("PRAGMA busy_timeout=1")
+        other = connect(self.directory / "sno.sqlite")
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        job = outbox.ready(now())[0]
+        task = asyncio.create_task(deliver(self.db, self.api, job, TEAM))
+        try:
+            async with asyncio.timeout(1):
+                while not self.api.calls("sendMessage"):
+                    await asyncio.sleep(0.01)
+            self.assertFalse(task.done())
+        finally:
+            other.execute("ROLLBACK")
+        await asyncio.wait_for(task, 2)
+        self.assertEqual(len(self.api.calls("sendMessage")), 1)
+        self.assertEqual(self.one("SELECT status FROM queue")[0], "done")
+
+    async def test_alert_rate_limit_and_rollback_on_repeated_failure(self):
+        worker = Incoming(self.receiver)
+        self.db.execute("""CREATE TRIGGER broken_input BEFORE INSERT ON subscriptions
+            BEGIN SELECT RAISE(FAIL,'sensitive error'); END""")
+        await self.update("/start")
+        self.db.execute("UPDATE people SET state='live:100:1000'")
+        for user in (STUDENT, 33):
+            item = self.raw_update(":toggle:2", user)
+            worker.inbox.store([(user, item)], now())
+            self.db.execute("UPDATE incoming SET attempts=3 WHERE failed IS NULL")
+            await worker.step(self.api)
+        self.assertEqual(worker.inbox.failures(), 2)
+        self.assertEqual(self.one("SELECT state FROM people WHERE id=?", STUDENT)[0], "")
+        self.assertEqual(self.one("SELECT count(*) FROM queue WHERE chat=?", ADMIN)[0], 1)
+        self.assertFalse(self.one("SELECT * FROM queue WHERE payload LIKE '%sensitive error%'"))
+        await self.update("/admin", ADMIN)
+        self.assertIn("Изолировано за 7 дней — 2", self.screen(ADMIN)["text"])
+
+    async def test_parallel_chat_burst_processes_each_callback_once(self):
+        worker = Incoming(self.receiver)
+        batch = []
+        for index in range(120):
+            user = 100 + index % 12
+            batch.append((user, self.raw_update(f":toggle:{index // 12 + 1}", user)))
+        for start in range(0, len(batch), 30):
+            worker.inbox.store(batch[start : start + 30], now())
+            worker.inbox.store(batch[start : start + 30], now())
+        stop = asyncio.Event()
+        async with asyncio.TaskGroup() as group:
+            for _ in range(2):
+                group.create_task(worker.work(self.api, stop))
+            async with asyncio.timeout(10):
+                while self.one("SELECT 1 FROM incoming"):
+                    await asyncio.sleep(0.01)
+            stop.set()
+            worker.wake.set()
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions")[0], 120)
+        self.assertEqual(len(self.api.calls("answerCallbackQuery")), 120)
+        self.assertEqual(self.one("SELECT count(*) FROM queue WHERE status='ready'")[0], 12)
+
+    async def test_single_worker_restart_and_cancellation(self):
+        from main import supervise
+
+        tries = []
+
+        async def unstable(stop):
+            tries.append(1)
+            if len(tries) == 1:
+                raise RuntimeError("sensitive update")
+            stop.set()
+
+        with patch("main.pause") as pause, self.assertLogs("main", level="ERROR") as logs:
+            await supervise(asyncio.Event(), unstable)
+        pause.assert_awaited_once()
+        self.assertEqual(len(tries), 2)
+        self.assertNotIn("sensitive update", str(logs.output))
+
+        async def cancelled(stop):
+            raise asyncio.CancelledError
+
+        with self.assertRaises(asyncio.CancelledError):
+            await supervise(asyncio.Event(), cancelled)
 
     def test_sqlite_auto_rollback_preserves_original_error(self):
         with self.assertRaises(sqlite3.IntegrityError), transaction(self.db):

@@ -78,6 +78,15 @@ CREATE VIEW IF NOT EXISTS post_recipients AS
     SELECT DISTINCT pt.post, s.person FROM post_topics pt
     JOIN subscriptions s ON s.topic=pt.topic
     JOIN people p ON p.id=s.person WHERE p.blocked=0;
+CREATE TABLE IF NOT EXISTS incoming(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL,
+    chat INTEGER NOT NULL, payload TEXT NOT NULL, received INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
+    error TEXT, failed INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS incoming_update ON incoming(update_id) WHERE failed IS NULL;
+CREATE INDEX IF NOT EXISTS incoming_ready ON incoming(id) WHERE failed IS NULL;
+CREATE INDEX IF NOT EXISTS incoming_chat ON incoming(chat,id) WHERE failed IS NULL;
+CREATE INDEX IF NOT EXISTS incoming_failed ON incoming(failed) WHERE failed IS NOT NULL;
 CREATE TABLE IF NOT EXISTS queue(
     id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL,
     method TEXT NOT NULL, payload TEXT NOT NULL, ticket INTEGER REFERENCES cases,

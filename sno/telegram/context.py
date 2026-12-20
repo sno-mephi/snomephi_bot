@@ -5,6 +5,7 @@ from sno.application.dialogs import Conversations
 from sno.application.publishing import release_due
 from sno.application.tickets import StudentTickets, TeamTickets
 from sno.domain import Post
+from sno.sqlite.inbox import Inbox
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.people import People
 from sno.sqlite.publications import Publications
@@ -41,9 +42,9 @@ def link_rows(post: Post):
     return [[(link.label, link.url)] for link in post.links]
 
 
-def publish_due(publications, outbox, now, *, immediate_id=None):
+def publish_due(publications, outbox, now, *, immediate_id=None, scheduled_id=None):
     recipients = 0
-    for broadcast in release_due(publications, now):
+    for broadcast in release_due(publications, now, immediate_id or scheduled_id):
         post = broadcast.post
         for person in broadcast.recipients:
             queue(outbox, person, post.payload, link_rows(post), post=post.id)
@@ -71,6 +72,7 @@ class Context:
     now: int
     people: People
     posts: Publications
+    inbox: Inbox
     outbox: Outbox
     student: StudentTickets
     staff: TeamTickets

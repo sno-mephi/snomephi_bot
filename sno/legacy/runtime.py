@@ -48,9 +48,7 @@ class VersionedReceiver(Receiver):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=5)
 
-    async def receive(self, bot: Bot, update: Update):
-        if update.update_id < self.offset():
-            return
+    async def dispatch(self, bot: Bot, update: Update):
         msg = update.message
         if msg and msg.text and re.fullmatch(r"/migrate(?:@\w+)?(?:\s.*)?", msg.text.strip(), re.IGNORECASE):
             with transaction(self.db):
@@ -82,7 +80,7 @@ class VersionedReceiver(Receiver):
             with transaction(self.db):
                 self.reconcile_dialogs()
             self.migration = None
-        await super().receive(bot, update)
+        await super().dispatch(bot, update)
 
     async def legacy(self, bot: Bot, update: Update, store: Collections):
         query = update.callback_query

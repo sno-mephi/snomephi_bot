@@ -1,4 +1,4 @@
-"""Aiogram routing. Commit the update offset in the same transaction as the effects."""
+"""Commit the inbox acknowledgement and the effects of each update together."""
 
 import contextlib
 import logging
@@ -16,6 +16,7 @@ from sno.domain import AccessDenied, AlreadyAssigned, Unavailable
 from sno.sqlite.database import set_value, setting, transaction
 from sno.sqlite.dialogs import Dialogs
 from sno.sqlite.files import Attachments
+from sno.sqlite.inbox import Inbox
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.people import People
 from sno.sqlite.publications import Publications
@@ -50,6 +51,7 @@ class Receiver:
         self.directory = Directory(db, self.owner)
         self.contact = contact.strip()[:100]
         self.username = username.lower()
+        self.inbox = Inbox(db)
         self.outbox = Outbox(db)
         with transaction(db):
             self.directory.seed(admins)
@@ -77,24 +79,20 @@ class Receiver:
         username = setting(self.db, f"owner_username_{self.owner}", "")
         return self.contact or (f"@{username}" if username else f"tg://user?id={self.owner}")
 
-    def offset(self):
-        # Telegram may pick a new random update id after an idle week.
-        if time.time() - int(setting(self.db, "last_update", "0")) >= 604800:
-            return 0
-        return int(setting(self.db, "offset", "0"))
-
     def acknowledge(self, update: Update):
-        set_value(self.db, "offset", update.update_id + 1)
-        set_value(self.db, "last_update", int(time.time()))
+        self.inbox.complete(update.update_id)
 
     async def receive(self, bot: Bot, update: Update):
-        if update.update_id < self.offset():
+        if not self.inbox.pending(update.update_id):
             return
-        await self.dispatcher.feed_update(bot, update)
-        if self.offset() <= update.update_id:
-            # Ignore unrelated groups and unsupported updates without polling them again.
+        await self.dispatch(bot, update)
+        if self.inbox.pending(update.update_id):
+            # Unrelated groups and unsupported updates have no business effects.
             with transaction(self.db):
                 self.acknowledge(update)
+
+    async def dispatch(self, bot: Bot, update: Update):
+        await self.dispatcher.feed_update(bot, update)
 
     @contextmanager
     def dialog(self, update: Update, actor: User, chat: int, *, after=0, source=None):
@@ -114,6 +112,7 @@ class Receiver:
             now=now,
             people=People(self.db),
             posts=Publications(self.db),
+            inbox=self.inbox,
             outbox=self.outbox,
             student=StudentTickets(tickets, user, now),
             staff=TeamTickets(tickets, user, now),
