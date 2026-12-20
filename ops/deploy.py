@@ -49,7 +49,6 @@ def check_head(revision):
 
 
 def build(revision):
-    check_head(revision)
     with tempfile.TemporaryDirectory() as work:
         git = ("git", "-C", work)
         run(*git, "init", "--bare", "--quiet")
@@ -165,7 +164,13 @@ def wait_ready(container, started):
 
 
 def deploy(revision):
-    old = inspect_service(SERVICE)["Id"]
+    check_head(revision)
+    current = inspect_service(SERVICE)
+    old = current["Id"]
+    labels = current["Config"]["Labels"] or {}
+    if labels.get("org.opencontainers.image.revision") == revision and current["State"]["Running"]:
+        wait_ready(old, int(time.time()))
+        return
     image = build(revision)
     check_head(revision)
     if docker("ps", "-aq", "--filter", f"name=^/{PREVIOUS}$"):

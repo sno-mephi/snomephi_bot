@@ -13,9 +13,14 @@ class Deployment(unittest.TestCase):
         self.head = self.enterContext(patch.object(deploy, "check_head"))
         self.enterContext(patch.object(deploy, "build", return_value="image"))
         self.enterContext(patch.object(deploy, "candidate", return_value="new"))
-        self.enterContext(
-            patch.object(deploy, "inspect_service", return_value={"Id": "old", "Image": "old-image"})
-        )
+        self.labels: dict[str, str] = {}
+        self.current = {
+            "Id": "old",
+            "Image": "old-image",
+            "Config": {"Labels": self.labels},
+            "State": {"Running": True},
+        }
+        self.enterContext(patch.object(deploy, "inspect_service", return_value=self.current))
         self.enterContext(patch.object(deploy, "docker", side_effect=self.docker))
 
     def docker(self, *args):
@@ -23,6 +28,12 @@ class Deployment(unittest.TestCase):
         if args[0] == "inspect":
             return "true" if "Running" in args[2] else "/sno-test-previous"
         return ""
+
+    def test_repeat_delivery_checks_poll_without_restart(self):
+        self.labels["org.opencontainers.image.revision"] = "revision"
+        deploy.deploy("revision")
+        self.ready.assert_called_once()
+        self.assertEqual(self.events, [])
 
     def test_outdated_revision_never_stops_bot(self):
         self.head.side_effect = RuntimeError("newer push")

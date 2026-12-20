@@ -1,4 +1,5 @@
 name: Test bot
+run-name: Deploy dev · ${{ github.sha }}
 
 on:
   push:
