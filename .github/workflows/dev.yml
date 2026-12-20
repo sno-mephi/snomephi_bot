@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Check deployment and rollback logic
+        run: python3 -m unittest -q ops.test_deploy
       - name: Build and test without Telegram access
         run: |
           docker build --tag sno-test:ci .
