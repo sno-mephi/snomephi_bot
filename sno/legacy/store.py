@@ -9,6 +9,7 @@ from sqlite3 import Connection
 
 from sno.sqlite.database import encode, setting, transaction
 
+FOLDER = "db_rollback"
 FILES = ("usercoll", "postcoll", "salerts")
 
 
@@ -44,13 +45,24 @@ def replace(path: Path, data: str):
 
 
 class Collections:
-    def __init__(self, db: Connection, directory: Path, owner: int):
+    def __init__(self, db: Connection, directory: Path, owner: int, snapshot: dict[str, str] | None = None):
         self.db = db
-        self.folder = directory / "db_test"
+        self.returning = snapshot is not None or setting(db, "bridge_return") == "1"
+        self.folder = directory / (FOLDER if self.returning else "db_test")
         self.folder.mkdir(exist_ok=True, mode=0o700)
         self.files = {name: self.folder / (name + ".json") for name in FILES}
         self.saved: dict[str, str] = {}
         self.revision = 0
+        if snapshot is not None:
+            # The caller publishes this journal and the mode flag in one transaction.
+            if not db.in_transaction:
+                raise RuntimeError("Rollback requires a transaction")
+            for name in FILES:
+                setattr(self, name, decode(snapshot[name]))
+            self.index()
+            self.saved = snapshot.copy()
+            db.executemany("INSERT OR REPLACE INTO legacy_json VALUES (?,?,0)", snapshot.items())
+            return
         with transaction(db):
             db.execute("""CREATE TABLE IF NOT EXISTS legacy_json(
                 name TEXT PRIMARY KEY, body TEXT NOT NULL, pending INTEGER NOT NULL)""")
@@ -64,7 +76,7 @@ class Collections:
         journal = {row["name"]: row for row in self.db.execute("SELECT * FROM legacy_json")}
         for name, path in self.files.items():
             previous = journal.get(name)
-            if previous and (previous["pending"] or not path.exists()):
+            if previous and (self.returning or previous["pending"] or not path.exists()):
                 data = previous["body"]
                 self.db.execute("UPDATE legacy_json SET pending=1 WHERE name=?", (name,))
             else:

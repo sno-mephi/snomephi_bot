@@ -16,13 +16,14 @@ from aiohttp import ClientError
 
 from sno.domain import AccessDenied, Unavailable
 from sno.legacy.store import migrated
-from sno.sqlite.database import transaction
+from sno.sqlite.database import setting, transaction
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.publications import Publications
 from sno.sqlite.tickets import Tickets
 from sno.telegram.api import METHODS, NETWORK_ERRORS, render
 from sno.telegram.context import publish_due, queue
 from sno.telegram.exports import send_export
+from sno.telegram.limits import TelegramLimitError, Traffic
 from sno.telegram.screens import show, show_history
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ def now():
 def rejected(db, job, team, error):
     retry = error.retry_after if isinstance(error, TelegramRetryAfter) else 0
     temporary = isinstance(error, (TelegramNetworkError, TelegramServerError, OSError, ClientError))
-    again = (retry or temporary) and job["attempts"] < 10
+    again = retry or (temporary and job["attempts"] < 10)
     delay = max(retry, min(1800, 2 ** min(job["attempts"] + 1, 11)))
     status = "ready" if again else "failed"
     code = 403 if isinstance(error, TelegramForbiddenError) else type(error).__name__
@@ -119,18 +120,28 @@ async def deliver(db, bot: Bot, job, team):
     await record_delivery(outbox.complete, job["id"], message_id)
 
 
-async def scheduler(db, stop: asyncio.Event):
+async def scheduler(db, stop: asyncio.Event, *, gate: asyncio.Event | None = None):
     publications = Publications(db)
     outbox = Outbox(db)
     retry_at = {}
     while not stop.is_set():
-        if migrated(db):
+        if migrated(db) or setting(db, "bridge_return") == "1":
             for number in publications.due_numbers(now()):
+                if gate and not gate.is_set():
+                    break
                 if retry_at.get(number, 0) > now():
                     continue
                 try:
                     with transaction(db):
                         publish_due(publications, outbox, now(), scheduled_id=number)
+                except TelegramLimitError as exc:
+                    with transaction(db):
+                        publications.schedule(number, None)
+                        queue(
+                            outbox,
+                            publications.get(number).author,
+                            f"Пост №{number} возвращён в черновики. {exc}",
+                        )
                 except (
                     ValueError,
                     KeyError,
@@ -148,22 +159,20 @@ async def scheduler(db, stop: asyncio.Event):
         await asyncio.sleep(1)
 
 
-async def sender(db, bot: Bot, team: int, stop: asyncio.Event):
+async def sender(db, bot: Bot, team: int, traffic: Traffic, stop: asyncio.Event):
     outbox = Outbox(db)
-    next_send = {}
     while not stop.is_set():
         try:
+            if traffic.until > time.time():
+                await asyncio.sleep(0.5)
+                continue
             jobs = outbox.ready(now())
-            job = next((j for j in jobs if next_send.get(j["chat"], 0) <= time.monotonic()), None)
+            job = next((j for j in jobs if traffic.ready(j["chat"])), None)
             if job is None:
                 await asyncio.sleep(0.1)
                 continue
             await deliver(db, bot, job, team)
-            spacing = 3.1 if job["chat"] < 0 else 0.95
-            if job["method"] in ("screen", "history"):
-                spacing = 0.35
-            next_send[job["chat"]] = time.monotonic() + spacing
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0)
         except (sqlite3.Error, OSError, ValueError) as exc:
             logger.error("sender: %s", type(exc).__name__)
             await asyncio.sleep(3)

@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import itertools
 import json
 import sqlite3
 import tempfile
@@ -15,6 +16,7 @@ from aiogram.types import BufferedInputFile, Message, Update
 
 from sno.application.access import Role
 from sno.domain import Link
+from sno.legacy import bridge
 from sno.legacy.alerts import scheduled
 from sno.legacy.migration import prepare
 from sno.legacy.runtime import VersionedReceiver
@@ -32,10 +34,12 @@ from sno.sqlite.database import (
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.publications import Publications
 from sno.storage import GIB, Storage, measure
+from sno.telegram.api import keyboard
 from sno.telegram.commands import CommandMenus
 from sno.telegram.context import publish_due
-from sno.telegram.delivery import deliver, now, scheduler
+from sno.telegram.delivery import deliver, now, scheduler, sender
 from sno.telegram.incoming import FetchUpdates, Incoming, chat_id
+from sno.telegram.limits import TelegramLimitError, Traffic, validate
 from sno.telegram.storage import check_storage
 from sno.telegram.updates import Receiver
 
@@ -1329,7 +1333,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.api.calls("sendMessage"))
         await self.menus.sync(self.api, instant + 5)
         self.assertIsNone(self.scoped(STUDENT))
-        await self.menus.sync(self.api, instant + 12)
+        self.assertGreaterEqual(self.menus.throttled_until, instant + 12)
+        self.menus = CommandMenus(CommandScopes(self.db), TEAM, {ADMIN})
+        self.assertGreaterEqual(self.menus.throttled_until, instant + 12)
+        await self.menus.sync(self.api, self.menus.throttled_until)
         self.assertEqual(self.scoped(STUDENT), [])
         self.assertFalse(self.one("SELECT 1 FROM command_scopes"))
 
@@ -1600,10 +1607,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("migrate", self.scoped(ADMIN))
         self.assertIn("admin", self.scoped(33))
         self.assertTrue(migrated(self.db))
-        self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR)
+        self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR | Role.MODERATOR)
         (self.directory / "db_test/usercoll.json").write_text("bad json")
         self.assertIsNone(self.versions())
-        self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR)
+        self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR | Role.MODERATOR)
         await self.update("/start")
         self.assertIn("Иванов Иван Иванович", self.screen()["text"])
         self.assertTrue(self.button("mine"))
@@ -2108,7 +2115,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await migration.transfer()
         await self.update(":team", 33)
         self.assert_denied()
-        self.assertEqual(self.roles_of(33), Role.EDITOR)
+        self.assertEqual(self.roles_of(33), Role.EDITOR | Role.MODERATOR)
         await self.revoke(33)
         await self.grant(44, Role.MODERATOR)
         await self.update(":link:2", ADMIN)
@@ -2311,3 +2318,266 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "Редактор, Модератор", self.one("SELECT payload FROM queue WHERE chat=44 ORDER BY id DESC")[0]
         )
+
+    async def modern(self):
+        migration = self.versions()
+        await self.register_legacy()
+        await self.update("/reg_33", ADMIN)
+        await self.update("/set_history Афиша", ADMIN)
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+
+    async def confirm_rollback(self):
+        await self.update("/rollback", ADMIN)
+        await self.update(self.button("revert:", ADMIN), ADMIN)
+        self.assertEqual(setting(self.db, "rollback_requested"), "1")
+        self.assertTrue(migrated(self.db))
+
+    async def test_round_trip_retains_posts_timers_and_profiles(self):
+        await self.modern()
+        original = (self.directory / "db_test/usercoll.json").read_bytes()
+        await self.update("/name")
+        await self.update("Новая подпись")
+        await self.update(":toggle:17")
+        posts = Publications(self.db)
+        scheduled_post = posts.create(ADMIN, {"text": "По подписке"}, None)
+        posts.toggle_topic(scheduled_post, 9)
+        posts.schedule(scheduled_post, now() + 3600)
+        draft = posts.create(ADMIN, {"text": "Черновик"}, None)
+        await self.receiver.maintain()
+        folder = self.directory / "db_rollback"
+        data = json.loads((folder / "usercoll.json").read_text())
+        self.assertEqual(data[str(STUDENT)]["name"], "Новая подпись")
+        self.assertEqual(json.loads((folder / "salerts.json").read_text()), {})
+        await self.update(":toggle:7")
+        await self.confirm_rollback()
+        await self.receiver.maintain()
+        self.assertFalse(migrated(self.db))
+        self.assertFalse(self.receiver.migration.source.users[STUDENT]["maths"])
+        await self.update("Это не вопрос")
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+        await self.update("/start")
+        await self.update("/team")
+        await self.update("/toggle_it")
+        self.assertEqual(posts.subscribers(scheduled_post), [])
+        await self.update("/toggle_it")
+        self.assertEqual(posts.subscribers(scheduled_post), [STUDENT])
+        await self.update("Новый вопрос")
+        self.assertEqual(self.one("SELECT alias FROM cases")[0], "Новая подпись")
+        await self.update("/start", ADMIN)
+        await self.update("/del_33", ADMIN)
+        await self.update("/reg_44", ADMIN)
+        for step in (
+            "/new_alert",
+            ":alert_creator change_text",
+            "Новый <анонс>",
+            ":alert_creator toggle?tag=it",
+            ":alert_creator alert_final",
+        ):
+            await self.update(step, ADMIN)
+        self.assertEqual(len(posts.feed()), 2)
+        (folder / "usercoll.json").write_text("bad")
+        migration = self.versions()
+        self.assertEqual(migration.source.folder, folder)
+        self.assertEqual(migration.source.users[STUDENT]["name"], "Новая подпись")
+        self.assertEqual(self.roles_of(33), Role.USER)
+        self.assertEqual(self.roles_of(44), Role.MODERATOR | Role.EDITOR)
+        posts.schedule(scheduled_post, now() - 1)
+        task = asyncio.create_task(scheduler(self.db, asyncio.Event()))
+        try:
+            async with asyncio.timeout(2):
+                while posts.get(scheduled_post).status != "sent":
+                    await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        self.assertIsNone(self.versions())
+        self.assertEqual(self.roles_of(33), Role.USER)
+        self.assertEqual(posts.get(draft).status, "draft")
+        self.assertEqual(len(posts.feed()), 3)
+        self.assertEqual(
+            [x[0] for x in self.db.execute("SELECT chat FROM queue WHERE post=?", (scheduled_post,))],
+            [STUDENT],
+        )
+        self.assertTrue(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=17", STUDENT))
+        self.assertEqual((self.directory / "db_test/usercoll.json").read_bytes(), original)
+        self.assertFalse(self.one("PRAGMA foreign_key_check"))
+
+    async def test_owner_only_rollback_expires_and_cannot_replay(self):
+        await self.modern()
+        await self.menus.sync(self.api, now())
+        self.assertIn("rollback", self.scoped(ADMIN))
+        self.assertNotIn("rollback", self.scoped(33))
+        await self.update("/admin", ADMIN)
+        await self.update(self.button("rollback", ADMIN), ADMIN)
+        stale = self.button("revert:", ADMIN)
+        await self.update(stale, 33)
+        self.assert_denied()
+        await self.update(":admin", ADMIN)
+        await self.update(stale, ADMIN)
+        self.assertEqual(setting(self.db, "rollback_requested"), "0")
+        await self.update("/rollback", ADMIN)
+        confirm = self.button("revert:", ADMIN)
+        started = now() - bridge.WINDOW
+        self.db.execute("UPDATE meta SET value=? WHERE key='migration_time'", (str(started),))
+        self.assertTrue(bridge.available(self.db, started + bridge.WINDOW - 1))
+        self.assertFalse(bridge.available(self.db, started + bridge.WINDOW))
+        self.versions()
+        await self.update(confirm, ADMIN)
+        await self.receiver.maintain()
+        await self.menus.sync(self.api, now())
+        self.assertNotIn("rollback", self.scoped(ADMIN))
+        self.assertEqual(setting(self.db, "rollback_closed"), "1")
+        self.assertEqual(setting(self.db, "rollback_requested"), "0")
+        self.assertFalse((self.directory / "db_rollback").exists())
+        self.assertTrue(migrated(self.db))
+
+    async def test_rollback_verification_failure_keeps_modern_receiver(self):
+        await self.modern()
+        for target in ("sno.legacy.runtime.backup", "sno.legacy.bridge.synchronize"):
+            await self.confirm_rollback()
+            with patch(target, side_effect=OSError):
+                await self.receiver.maintain()
+            self.assertTrue(migrated(self.db))
+            self.assertTrue(self.receiver.open.is_set())
+            self.assertEqual(setting(self.db, "rollback_requested"), "0")
+            await self.update("/start")
+            self.assertIn("СНО НИЯУ МИФИ", self.screen()["text"])
+
+    async def test_aiogram_throttle_and_persistent_flood_wait(self):
+        traffic = Traffic(self.db)
+        traffic.start = 0
+        calls = []
+
+        async def request(bot, method, timeout=None):
+            calls.append((method, asyncio.get_running_loop().time()))
+            if method.__api_method__ == "editMessageText":
+                raise TelegramRetryAfter(method, "retry", 10)
+            return True
+
+        async with Bot("999:offline") as bot:
+            bot.session.middleware(traffic)
+            with patch.object(bot.session, "make_request", request):
+                await bot.send_message(TEAM, "Текст")
+                self.assertFalse(traffic.ready(TEAM))
+                self.assertEqual(traffic.chats[TEAM].time_period, 3.1)
+                await bot.send_message(STUDENT, "Текст")
+                self.assertGreaterEqual(calls[-1][1] - calls[0][1], 0.045)
+                self.assertFalse(traffic.ready(STUDENT))
+                with self.assertRaises(TelegramRetryAfter):
+                    await bot.edit_message_text("Новый текст", chat_id=STUDENT, message_id=1)
+                self.assertGreaterEqual(calls[-1][1] - calls[-2][1], 1)
+                resumed = Traffic(self.db)
+                resumed.start = 0
+                self.assertFalse(resumed.ready(77))
+                self.assertGreaterEqual(resumed.until, now() + 9)
+                await bot.answer_callback_query("id", text="а" * 220)
+                self.assertEqual(len(calls[-1][0].text), 200)
+                with self.assertRaises(TelegramRetryAfter):
+                    await bot.copy_message(88, STUDENT, 1)
+                with self.assertRaises(TelegramLimitError):
+                    await bot.send_message(33, "а" * 4097)
+                self.assertEqual(len(calls), 4)
+
+    async def test_bot_api_boundaries_and_oversized_input(self):
+        keyboard([("OK", "😀" * 16)])
+        for bad in ("", "я" * 33, "😀" * 17):
+            with self.assertRaises(TelegramLimitError):
+                keyboard([("X", bad)])
+        validate({"text": "<b>" + "я" * 4096 + "</b>", "parse_mode": "HTML"})
+        validate({"caption": "😀" * 1024, "caption_entities": [{"offset": 2, "length": 2046}]})
+        for payload in (
+            {"caption": "я" * 1025},
+            {"text": "я" * 4097},
+            {"text": "😀", "entities": [{"offset": 1, "length": 1}]},
+            {"vcard": "я" * 1025},
+            {"question": "?", "options": [{"text": "а"}] * 13},
+            {"commands": [{"command": "X", "description": "д"}]},
+        ):
+            with self.assertRaises(TelegramLimitError):
+                validate(payload)
+        await self.update("/post", ADMIN)
+        await self.update(dict(DOC, caption="я" * 1025), ADMIN)
+        self.assertIn("1024", self.screen(ADMIN)["text"])
+        self.assertFalse(self.one("SELECT 1 FROM files"))
+        self.assertFalse(self.one("SELECT 1 FROM posts"))
+        await self.update(dict(DOC, caption="я" * 1024), ADMIN)
+        self.assertTrue(self.one("SELECT 1 FROM posts"))
+
+    async def test_real_sender_paces_broadcast_and_preserves_chat_order(self):
+        traffic = Traffic(self.db)
+        traffic.start = 0
+        outbox = Outbox(self.db)
+        outbox.enqueue(TEAM, "sendMessage", {"text": "Вопрос 1"})
+        outbox.enqueue(TEAM, "sendMessage", {"text": "Вопрос 2"})
+        people = range(100, 135)
+        self.db.executemany("INSERT INTO people(id,created) VALUES (?,0)", ((person,) for person in people))
+        self.db.executemany("INSERT INTO subscriptions VALUES (?,1)", ((person,) for person in people))
+        posts = Publications(self.db)
+        num = posts.create(ADMIN, {"text": "Рассылка"}, None)
+        posts.toggle_topic(num, 1)
+        posts.schedule(num, now())
+        with transaction(self.db):
+            publish_due(posts, outbox, now(), immediate_id=num)
+        self.db.execute("DELETE FROM subscriptions WHERE person=105")
+        stop = asyncio.Event()
+        calls = []
+
+        async def offline(bot, method, timeout=None):
+            calls.append((method.chat_id, method.text, asyncio.get_running_loop().time()))
+            if len(calls) == 36:
+                stop.set()
+            return await self.api(method)
+
+        async with Bot("999:offline") as bot:
+            bot.session.middleware(traffic)
+            with patch.object(bot.session, "make_request", offline):
+                await asyncio.wait_for(sender(self.db, bot, TEAM, traffic, stop), 10)
+        group = [call for call in calls if call[0] == TEAM]
+        self.assertEqual([x[1] for x in group], ["Вопрос 1", "Вопрос 2"])
+        self.assertGreaterEqual(group[-1][2] - group[0][2], 3.05)
+        self.assertTrue(all(b[2] - a[2] > 0.044 for a, b in itertools.pairwise(calls)))
+        self.assertNotEqual(calls[1][0], TEAM)
+        self.assertNotIn(105, [c[0] for c in calls])
+        self.assertEqual(outbox.totals(num), {"done": 34, "skipped": 1})
+
+    async def test_automatic_role_upgrade_only_for_untouched_grants(self):
+        self.db.execute("INSERT INTO meta VALUES('legacy_editors','[33,44,55]')")
+        self.db.executemany(
+            "INSERT INTO staff(person,roles,version) VALUES (?,?,?)", [(33, 2, 1), (44, 0, 2), (55, 2, 1)]
+        )
+        self.db.execute("INSERT INTO role_changes(actor,person,previous,current,created) VALUES(22,55,0,2,0)")
+        self.versions()
+        self.assertEqual(self.roles_of(33), Role.EDITOR | Role.MODERATOR)
+        self.assertEqual(self.roles_of(44), Role.USER)
+        self.assertEqual(self.roles_of(55), Role.EDITOR)
+
+    async def test_rollback_waits_for_inflight_action_then_projects_last_change(self):
+        await self.modern()
+        await self.confirm_rollback()
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        route = self.receiver.route
+
+        async def paused(bot, update):
+            started.set()
+            await finish.wait()
+            await route(bot, update)
+
+        with patch.object(self.receiver, "route", paused):
+            task = asyncio.create_task(self.update(":toggle:9"))
+            await started.wait()
+            change = asyncio.create_task(self.receiver.maintain())
+            try:
+                async with asyncio.timeout(3):
+                    while self.receiver.open.is_set():
+                        await asyncio.sleep(0.01)
+                self.assertTrue(migrated(self.db))
+            finally:
+                finish.set()
+                await asyncio.gather(task, change)
+        self.assertFalse(migrated(self.db))
+        self.assertFalse(self.receiver.migration.source.users[STUDENT]["it"])
+        self.assertTrue(self.receiver.open.is_set())

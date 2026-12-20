@@ -4,27 +4,31 @@ import time
 from html import escape
 
 from sno.domain import Link
-from sno.legacy.catalog import TAGS, buttons, draft, payload, timestamp
+from sno.legacy.catalog import TAGS, TOPIC_NAMES, buttons, draft, payload, timestamp
+from sno.legacy.migration import ALL, publication, save_publication
 from sno.legacy.store import Collections, insert
 from sno.sqlite.outbox import Outbox
-from sno.telegram.api import keyboard
-from sno.telegram.context import queue
+from sno.telegram.api import keyboard, render
+from sno.telegram.context import message_body, queue
+from sno.telegram.limits import validate, visible
 
 MAIN = "alert_creator main"
 TIMED = "salert-creators main"
 CANCEL = ("Отмена", "reset_status")
 
 
-def broadcast(store: Collections, post: dict, tags=()) -> int:
+def broadcast(store: Collections, post: dict, tags=(), number=None) -> int:
     outbox = Outbox(store.db)
     body = payload(post)
     rows = [[button] for button in buttons(post)]
-    count = 0
-    for uid, person in store.users.items():
-        if uid > 0 and (not tags or any(person.get(tag) for tag in tags)):
-            queue(outbox, uid, body, rows)
-            count += 1
-    return count
+    recipients = [
+        uid
+        for uid, person in store.users.items()
+        if uid > 0 and (not tags or any(person.get(tag) for tag in tags))
+    ]
+    method, params = render(message_body(body, rows))
+    outbox.broadcast(recipients, method, params, number)
+    return len(recipients)
 
 
 def scheduled(store: Collections, now: int):
@@ -50,7 +54,25 @@ class Editor:
         self.user = store.users[uid]
         self.outbox = Outbox(store.db)
 
+    def persist(self, post: dict, tags: list[str] | None = None):
+        topics = dict(self.store.db.execute("SELECT title,id FROM topics"))
+        titles = {TOPIC_NAMES[tag] for tag in tags} if tags else {ALL}
+        record = publication(post, self.uid, "sent" if tags else "scheduled", titles)
+        return save_publication(self.store.db, record, topics, int(time.time()))
+
     def start(self, timed: bool):
+        if (
+            self.store.returning
+            and timed
+            and not self.store.db.execute(
+                "SELECT 1 FROM subscriptions JOIN topics ON topic=topics.id WHERE title=? LIMIT 1", (ALL,)
+            ).fetchone()
+        ):
+            return queue(
+                self.outbox,
+                self.uid,
+                "Нет подписчиков темы «Рассылки по таймеру». Действующие рассылки по другим темам сохранят расписание.",
+            )
         self.user.pop("alert_uid", None)
         if timed:
             self.user["salert"] = {"name": None, "time": None, "text": None, "photo": None, "buttons": []}
@@ -82,9 +104,11 @@ class Editor:
         return draft(self.user)
 
     def display(self, text, rows, photo=None):
+        body = payload({"text": text, "photo": photo})
+        validate(body)
         self.outbox.show(
             self.uid,
-            {**payload({"text": text, "photo": photo}), "reply_markup": keyboard(*rows)},
+            {**body, "reply_markup": keyboard(*rows)},
             self.after,
             None,
         )
@@ -95,6 +119,8 @@ class Editor:
         text, photo = current.get("text"), current.get("photo")
         title = "рассылок по таймеру" if self.timed else "уведомлений"
         body = f"<b>Конструктор {title}</b>"
+        if self.store.returning and self.timed:
+            body += "\nПолучатели · подписчики темы «Рассылки по таймеру»"
         rows = [[("Изменить фото" if photo else "Добавить фото", self.prefix + "change_photo")]]
         if photo:
             rows.append([("Удалить фото", self.prefix + "delete_photo")])
@@ -108,7 +134,10 @@ class Editor:
             rows.append([(name or "Без названия", self.prefix + f"button_preview?id={i}")])
         valid = all(name and url for name, url in links)
         if text:
-            body += "\n\nТекст уведомления:\n" + text
+            if len(visible(text, "HTML")) < (600 if photo else 3600):
+                body += "\n\nТекст уведомления:\n" + text
+            else:
+                body += "\n\nПолный текст доступен в предпросмотре."
             if valid:
                 rows.append([("Предпросмотр", self.prefix + "preview")])
         if self.timed:
@@ -158,10 +187,13 @@ class Editor:
         if self.timed and data == "salert planning add":
             post = self.post
             if post.get("name") and post.get("time") and timestamp(post["time"]) > time.time():
-                payload(post)
+                validate(payload(post))
                 for name, url in buttons(post):
                     Link(name, url)
-                insert(self.store.salerts, self.user.pop("salert"))
+                if self.store.returning:
+                    self.persist(self.user.pop("salert"))
+                else:
+                    insert(self.store.salerts, self.user.pop("salert"))
                 self.user.pop("status")
                 self.display("Ваша задача успешно встала в очередь!", [])
             return
@@ -189,6 +221,8 @@ class Editor:
             return self.set_content("photo", None)
         links = self.post.get("buttons") if self.timed else self.status[3]
         if cmd == "add_button":
+            if len(links) >= 10:
+                return queue(self.outbox, self.uid, "Можно добавить до 10 кнопок.")
             links.append({"title": None, "link": None} if self.timed else {"name": None, "url": None})
             param = f"id={len(links) - 1}"
             cmd = "name_button"
@@ -227,12 +261,15 @@ class Editor:
             post = self.post
             for name, url in buttons(post):
                 Link(name, url)
-            count = broadcast(self.store, post, tags)
+            number = self.persist(post, tags) if self.store.returning else None
+            count = broadcast(self.store, post, tags, number)
             for tag in tags:
                 row = next((x for x in self.store.postcoll.values() if x["tag"] == tag), None)
                 if row is None:
                     row = {"tag": tag}
                     insert(self.store.postcoll, row)
+                if number:
+                    row["_modern_post"] = number
                 row.update(
                     text=post["text"],
                     keyboard=post["keyboard"],
@@ -243,6 +280,8 @@ class Editor:
             self.display(f"Уведомления поставлены в очередь ({count} получателей)!", [])
 
     def set_content(self, key, value):
+        if key in ("text", "photo") and value:
+            validate(payload({**self.post, key: value}))
         if self.timed:
             self.post[key] = value
         else:
@@ -260,7 +299,7 @@ class Editor:
         if not text:
             return
         if state in ("salert_creators writing text", "alert_creator writing_text"):
-            return self.set_content("text", text)
+            return self.set_content("text", escape(text))
         if state == "salert sending time":
             try:
                 if timestamp(text) <= time.time():
@@ -269,6 +308,8 @@ class Editor:
                 return self.prompt(state, 'Укажите будущее время по Москве в формате "dd.mm.yyyy hh:mm".')
             return self.set_content("time", text)
         if state == "job waiting salert name":
+            if len(text) > 100:
+                return self.prompt(state, "Введите до 100 символов.")
             return self.set_content("name", text.lower())
         if "?id=" in state:
             i = int(state.split("?id=")[1])

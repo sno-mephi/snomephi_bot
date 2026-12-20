@@ -22,7 +22,7 @@ def menu(ctx: Context):
     elif uses_profile:
         details += "\n\nМожно оставить имя из Telegram, указать ФИО или задать вопрос без имени."
     ctx.say(
-        formatted(Bold("СНО НИЯУ МИФИ · тест"), "\n\n", details, "\n\nПодпись к вопросам · ", name),
+        formatted(Bold("СНО НИЯУ МИФИ"), "\n\n", details, "\n\nПодпись к вопросам · ", name),
         [("💬 Продолжить", f"resume:{dialog.ticket}", "primary"), ("Завершить", f"end:{dialog.ticket}")]
         if dialog
         else [],

@@ -26,6 +26,7 @@ from sno.telegram.api import NETWORK_ERRORS
 from sno.telegram.content import TooLarge, content, download
 from sno.telegram.context import DEAD, HOME, Context, denial, queue
 from sno.telegram.dialogs import release_responder
+from sno.telegram.limits import TelegramLimitError, validate
 from sno.telegram.router import callback, private_message
 from sno.telegram.team import shared_user
 from sno.telegram.tickets import inbox, team_reply
@@ -144,6 +145,9 @@ class Receiver:
             self.db.execute("SAVEPOINT action")
             try:
                 yield ctx
+            except TelegramLimitError as exc:
+                self.db.execute("ROLLBACK TO action")
+                ctx.notice(str(exc))
             except AccessDenied:
                 self.db.execute("ROLLBACK TO action")
                 ctx.deny()
@@ -209,6 +213,13 @@ class Receiver:
                 shared_user(ctx, message.users_shared)
             return
         payload = content(message)
+        if payload:
+            try:
+                validate(payload)
+            except TelegramLimitError as exc:
+                with self.dialog(event_update, message.from_user, chat, after=message.message_id) as ctx:
+                    ctx.notice(str(exc))
+                return
         data = None
         file = None
         issue = "Этот тип сообщения бот передать не может. Пришлите скриншот или опишите его текстом."

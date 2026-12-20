@@ -23,6 +23,7 @@ from sno.telegram.api import NETWORK_ERRORS
 from sno.telegram.commands import CommandMenus
 from sno.telegram.delivery import scheduler, sender
 from sno.telegram.incoming import WORKERS, Incoming
+from sno.telegram.limits import Traffic
 from sno.telegram.storage import check_storage
 
 logger = logging.getLogger(__name__)
@@ -49,13 +50,13 @@ async def snapshots(db, directory, receiver, stop):
         await pause(stop, 300)
 
 
-async def supervise(stop: asyncio.Event, work, *args):
+async def supervise(stop: asyncio.Event, work, *args, **kwargs):
     """Restart only the failed loop. Never log Telegram payloads, tokens or exception messages."""
     delay = 1
     while not stop.is_set():
         started = time.monotonic()
         try:
-            await work(*args, stop)
+            await work(*args, stop, **kwargs)
             return
         except Exception as exc:  # noqa: BLE001 - supervise one independent background loop
             if time.monotonic() - started > 60:
@@ -92,14 +93,15 @@ async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int
         logger.info(
             "@%s started with aiogram long polling (%s)", me.username, "modern" if migrated(db) else "legacy"
         )
+        traffic = Traffic(db)
+        bot.session.middleware(traffic)
         incoming = Incoming(receiver)
         async with asyncio.TaskGroup() as group:
-            if receiver.migration:
-                group.create_task(supervise(stop, receiver.migration.run))
-                group.create_task(supervise(stop, receiver.timers))
+            group.create_task(supervise(stop, receiver.transitions))
+            group.create_task(supervise(stop, receiver.timers))
             group.create_task(supervise(stop, menus.run, bot))
-            group.create_task(supervise(stop, sender, db, bot, team))
-            group.create_task(supervise(stop, scheduler, db))
+            group.create_task(supervise(stop, sender, db, bot, team, traffic))
+            group.create_task(supervise(stop, scheduler, db, gate=receiver.open))
             group.create_task(supervise(stop, snapshots, db, directory, receiver))
             group.create_task(supervise(stop, incoming.poll, bot))
             for _ in range(WORKERS):

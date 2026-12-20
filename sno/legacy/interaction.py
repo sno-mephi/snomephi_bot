@@ -3,17 +3,23 @@
 import datetime as dt
 import re
 import time
+from html import escape
 
+from sno.application.access import Access, Role, Team
 from sno.domain import Unavailable
 from sno.legacy.alerts import CANCEL, Editor
-from sno.legacy.catalog import EDITOR, SETTINGS, TAGS, TIMER, WEEK, draft
+from sno.legacy.catalog import EDITOR, SETTINGS, TAGS, TIMER, TOPIC_NAMES, WEEK, draft
 from sno.legacy.store import Collections
 from sno.presentation import MOSCOW
+from sno.sqlite.dialogs import Dialogs
 from sno.sqlite.outbox import Outbox
+from sno.sqlite.roles import LEGACY_STAFF, Directory
 from sno.sqlite.tickets import Tickets
 from sno.telegram.api import keyboard
 from sno.telegram.context import queue
+from sno.telegram.dialogs import release_responder
 from sno.telegram.formatting import labeled
+from sno.telegram.limits import visible
 
 HELP = """Это коммуникационный бот Студенческого научного общества НИЯУ МИФИ.
 
@@ -51,16 +57,64 @@ class Interaction:
         self.username = username
         self.uid = uid
         self.user = store.users.get(uid, {})
-        self.admin = int(self.user.get("access_level", 0)) >= 1
+        self.directory = Directory(self.db, owner)
+        access = (
+            Access(self.directory.member(uid).roles)
+            if store.returning
+            else Access(LEGACY_STAFF if int(self.user.get("access_level", 0)) >= 1 else Role.USER)
+        )
+        self.editor = access.allows(Role.EDITOR)
+        self.moderator = access.allows(Role.MODERATOR)
         self.outbox = Outbox(self.db)
         self.tickets = Tickets(self.db)
         self.now = int(time.time())
+
+    def sync_profile(self):
+        # The modern scheduler remains active. Apply legacy preferences in this same transaction.
+        row = self.store.users.get(self.uid)
+        if not row or not row.get("name"):
+            return
+        alias = None if row.get("_anonymous") else row["name"]
+        self.db.execute(
+            """INSERT INTO people(id,alias,created) VALUES(?,?,?)
+            ON CONFLICT(id) DO UPDATE SET alias=coalesce(excluded.alias,people.alias),blocked=0""",
+            (self.uid, alias, self.now),
+        )
+        for tag, title in TOPIC_NAMES.items():
+            if tag not in row:
+                continue
+            if row[tag]:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO subscriptions SELECT ?,id FROM topics WHERE title=?",
+                    (self.uid, title),
+                )
+            else:
+                self.db.execute(
+                    "DELETE FROM subscriptions WHERE person=? AND topic=(SELECT id FROM topics WHERE title=?)",
+                    (self.uid, title),
+                )
+
+    def change_access(self, target, grant):
+        if self.store.returning:
+            before = self.directory.member(target)
+            roles = before.roles | LEGACY_STAFF if grant else Role.USER
+            Team(self.directory, self.uid, self.now).change(target, before.version, roles)
+            if Access(before.roles).loses(Role.MODERATOR, roles):
+                release_responder(Dialogs(self.db), self.outbox, self.team, target)
+        if grant:
+            self.store.ensure(target)["access_level"] = 1
+            return self.say("Администратор успешно добавлен в систему!")
+        if target in self.store.users:
+            self.store.users[target].pop("access_level", None)
+            self.store.users[target].pop("_editor", None)
+            self.store.users[target].pop("status", None)
+        self.say("Администратор успешно удален из системы!")
 
     def say(self, text, *rows):
         queue(self.outbox, self.uid, text, rows)
 
     def home(self, text):
-        labels = [WEEK, SETTINGS] + ([EDITOR] if self.admin else [])
+        labels = [WEEK, SETTINGS] + ([EDITOR] if self.editor else [])
         queue(
             self.outbox,
             self.uid,
@@ -211,11 +265,11 @@ class Interaction:
 
     def accepts_attachment(self, body: dict) -> bool:
         if "document" in body:
-            return bool(self.user.get("name") or self.admin)
+            return bool(self.user.get("name") or self.editor)
         state = (self.user.get("status") or [""])[0]
         return (
             "photo" in body
-            and self.admin
+            and self.editor
             and state in ("alert_creator sending_photo", "salert_creators sending photo")
         )
 
@@ -223,8 +277,14 @@ class Interaction:
         text = body.get("text", "")
         cmd, _, args = text.partition(" ")
         cmd = cmd.split("@")[0]
+        if cmd == "/rollback":
+            return self.say("Сейчас работает старая версия. Откройте /start.")
         if cmd == "/start":
-            if self.admin and (match := re.fullmatch(r"(\d{1,15})(?:_(\d{1,15}))?", args)):
+            if self.user.pop("_resume", False):
+                return self.home(
+                    "Включена старая версия. Следующие сообщения и документы сразу попадут в беседу СНО."
+                )
+            if self.moderator and (match := re.fullmatch(r"(\d{1,15})(?:_(\d{1,15}))?", args)):
                 return self.contact(int(match[1]), int(match[2]) if match[2] else None)
             if "name" in self.user:
                 return self.home("Вы уже зарегистрированы")
@@ -232,13 +292,16 @@ class Interaction:
             return self.say("Приветствуем! Введите ФИО для прохождения регистрации.")
         if not self.user:
             return self.say("Недостаточно прав!")
+        if self.user.get("_resume"):
+            return self.say("Сообщение не отправлено. Сейчас работает старая версия. Откройте /start.")
         if cmd == "/help":
             return self.home(HELP)
         if text == WEEK:
             week = self.store.users.get(-2, {}).get(
                 "text", "<i>Список мероприятий пока не загружен в систему.</i>"
             )
-            return self.home("<b>Мероприятия этой недели</b>\n\n" + week)
+            heading = "<b>Мероприятия этой недели</b>\n\n"
+            return self.home(heading + week if len(visible(heading + week, "HTML")) <= 4096 else week)
         if text == SETTINGS:
             return self.home(preferences(self.user))
         if cmd.startswith("/toggle_"):
@@ -251,42 +314,43 @@ class Interaction:
             )
             return
         if cmd == "/set_history" or cmd in ("/new_alert", "/new_salert") or text in (EDITOR, TIMER):
-            if not self.admin:
+            if not self.editor:
                 return self.say("Недостаточно прав!")
             if cmd == "/set_history":
-                self.store.ensure(-2)["text"] = args.strip()
+                week = self.store.ensure(-2)
+                week.pop("_modern_post", None)
+                week["text"] = escape(args.strip())
                 return self.say("Готово!")
             return Editor(self.store, self.uid, message_id).start(cmd == "/new_salert" or text == TIMER)
         if match := re.fullmatch(r"/(reg|del)_(\d{1,15})", cmd):
             target = int(match[2])
             if self.uid != self.owner or target in (0, self.owner):
                 return self.say("Недостаточно прав!")
-            if match[1] == "reg":
-                self.store.ensure(target)["access_level"] = 1
-                return self.say("Администратор успешно добавлен в систему!")
-            if target in self.store.users:
-                self.store.users[target].pop("access_level", None)
-            return self.say("Администратор успешно удален из системы!")
-        if cmd == "/reload_data" and self.uid == self.owner:
+            return self.change_access(target, match[1] == "reg")
+        if cmd == "/reload_data" and self.uid == self.owner and not self.store.returning:
             self.store.reload_users(self.owner)
             return self.say("Данные перезагружены!")
         if cmd in ("/save_data", "/reload_data", "/rerun", "/eval", "/asynceval"):
             if self.uid == self.owner and cmd == "/save_data":
                 return self.say("Данные сохранены!")
             return self.say("Команда недоступна.")
+        if text.strip().startswith("/") and self.store.returning:
+            return self.say("Команда недоступна. Откройте /start.")
         status = self.user.get("status")
-        if self.admin and status and draft(self.user) is not None:
+        if self.editor and status and draft(self.user) is not None:
             return Editor(self.store, self.uid).input(text, body.get("photo"), body.get("uid"))
         if not text and "document" not in body:
             return self.say(
                 "Забыли предупредить: бот поддерживает отправку только текстовых сообщений или вложений в виде файлов. "
             )
-        if self.admin and status and status[0] == "writing_to":
+        if self.moderator and status and status[0] == "writing_to":
             return self.preview(body, file)
         if "name" not in self.user:
             if not text or len(text) > 200:
                 return self.say("Введите свое ФИО.")
+            self.user.pop("_anonymous", None)
             self.user["name"] = text
+            self.user["_confirm_name"] = True
             return self.say(
                 f"Проверьте правильность данных: {text}",
                 [("Все верно", "reg_successful")],
@@ -296,12 +360,18 @@ class Interaction:
 
     def callback(self, data, chat, source):
         if chat == self.team:
-            if self.admin and (m := re.fullmatch(r"question_answered\?uid=(\d{1,15})", data)):
+            if self.moderator and (m := re.fullmatch(r"question_answered\?uid=(\d{1,15})", data)):
                 ticket = self.outbox.ticket_for_reply(self.team, source)
                 if ticket:
                     self.mark(int(m[1]), ticket, source)
             return
-        if not self.user:
+        if not self.user or self.user.get("_resume"):
+            raise Unavailable
+        if (
+            self.store.returning
+            and data in ("reg_successful", "change_name")
+            and not self.user.pop("_confirm_name", False)
+        ):
             raise Unavailable
         if data == "reg_successful" and self.user.get("name"):
             self.user.update({tag: True for tag in TAGS if tag != "clubs"})
@@ -312,18 +382,18 @@ class Interaction:
             self.user.pop("name", None)
             self.outbox.enqueue(chat, "editMessageText", {"message_id": source, "text": "Введите свое ФИО."})
             return
-        if not self.admin:
+        if not (self.editor or self.moderator):
             raise Unavailable
         if data == "reset_status":
             self.reset()
             self.outbox.enqueue(chat, "deleteMessage", {"message_id": source})
             return
         status = self.user.get("status")
-        if status and status[0] == "writing_to":
+        if self.moderator and status and status[0] == "writing_to":
             if data == "send_anonymously":
                 return self.answer()
             if data == "edit_anonymously":
                 status[2] = None
                 self.say("Отправьте новый текст сообщения.", [CANCEL])
-        elif status and draft(self.user) is not None:
+        elif self.editor and status and draft(self.user) is not None:
             Editor(self.store, self.uid).action(data)

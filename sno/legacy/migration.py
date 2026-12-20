@@ -6,13 +6,12 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 
-from sno.application.access import Role
 from sno.domain import Link
 from sno.legacy.catalog import TOPIC_NAMES, buttons, draft, payload, timestamp
 from sno.legacy.store import Collections, decode, migrated
-from sno.sqlite.database import encode, set_value, setting, transaction
+from sno.sqlite.database import backup, encode, set_value, setting, transaction
 from sno.sqlite.outbox import Outbox
-from sno.sqlite.roles import Directory
+from sno.sqlite.roles import LEGACY_STAFF, Directory
 from sno.telegram.context import queue
 
 logger = logging.getLogger(__name__)
@@ -60,17 +59,18 @@ def prepare(snapshot: dict[str, str], owner: int) -> Plan:
             plan.counter = max(0, int(row["content"]))
             continue
         if uid == -2:
-            if row.get("text"):
+            if row.get("text") and not row.get("_modern_post"):
                 plan.posts.append(publication(row, owner, "sent", {"Афиша недели"}))
             continue
         if uid <= 0:
             raise ValueError("Unknown legacy service record")
-        alias = row.get("name")
+        alias = None if row.get("_anonymous") else row.get("name")
         if alias is not None and not isinstance(alias, str):
             raise ValueError("Invalid name")
         plan.users.append((uid, alias))
         if int(row.get("access_level", 0)) >= 1:
             plan.editors.add(uid)
+        if uid in plan.editors or row.get("_editor"):
             post = draft(row)
             if post and (post.get("text") or post.get("photo")):
                 topics = {TOPIC_NAMES[tag] for tag in post.get("tags", [])}
@@ -89,6 +89,8 @@ def prepare(snapshot: dict[str, str], owner: int) -> Plan:
     # postcoll keeps one most recent post per tag. A multi-tag post should appear once.
     seen = {}
     for row in decode(snapshot["postcoll"]).values():
+        if row.get("_modern_post"):
+            continue
         post = publication(row, owner, "sent", {TOPIC_NAMES[row["tag"]]})
         key = (post.body, post.links)
         if key in seen:
@@ -99,6 +101,26 @@ def prepare(snapshot: dict[str, str], owner: int) -> Plan:
     for row in timers.values():
         plan.posts.append(publication(row, owner, "scheduled", {ALL}))
     return plan
+
+
+def save_publication(db: sqlite3.Connection, post: Publication, topics: dict[str, int], now: int):
+    result = db.execute(
+        """INSERT INTO posts(author,payload,buttons,status,due,published,file)
+           VALUES (?,?,?,?,?,?,(SELECT id FROM files WHERE uid=?))""",
+        (
+            post.author,
+            post.body,
+            post.links,
+            post.status,
+            post.due,
+            now if post.status == "sent" else None,
+            post.photo_uid,
+        ),
+    )
+    db.executemany(
+        "INSERT INTO post_topics VALUES (?,?)", ((result.lastrowid, topics[t]) for t in post.topics)
+    )
+    return result.lastrowid
 
 
 def apply(db: sqlite3.Connection, plan: Plan, owner: int):
@@ -112,6 +134,7 @@ def apply(db: sqlite3.Connection, plan: Plan, owner: int):
             ((uid, name, now) for uid, name in plan.users),
         )
         titles = set(TOPIC_NAMES.values()) | {title for _, title in plan.subscriptions}
+        titles.update(title for post in plan.posts for title in post.topics)
         db.executemany("INSERT OR IGNORE INTO topics(title) VALUES (?)", ((t,) for t in sorted(titles)))
         topics = dict(db.execute("SELECT title,id FROM topics"))
         db.executemany(
@@ -123,22 +146,7 @@ def apply(db: sqlite3.Connection, plan: Plan, owner: int):
             ((uid, topics[t]) for uid, t in plan.disabled),
         )
         for post in plan.posts:
-            result = db.execute(
-                """INSERT INTO posts(author,payload,buttons,status,due,published,file)
-                   VALUES (?,?,?,?,?,?,(SELECT id FROM files WHERE uid=?))""",
-                (
-                    post.author,
-                    post.body,
-                    post.links,
-                    post.status,
-                    post.due,
-                    now if post.status == "sent" else None,
-                    post.photo_uid,
-                ),
-            )
-            db.executemany(
-                "INSERT INTO post_topics VALUES (?,?)", ((result.lastrowid, topics[t]) for t in post.topics)
-            )
+            save_publication(db, post, topics, now)
         current = db.execute("SELECT seq FROM sqlite_sequence WHERE name='cases'").fetchone()
         if current:
             db.execute("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='cases'", (plan.counter,))
@@ -150,12 +158,14 @@ def apply(db: sqlite3.Connection, plan: Plan, owner: int):
             person INTEGER PRIMARY KEY REFERENCES people ON DELETE CASCADE)""")
         db.executemany(
             "INSERT OR IGNORE INTO old_keyboards VALUES (?)",
-            ((uid,) for uid, name in plan.users if name and uid != owner),
+            ((uid,) for uid, name in plan.users if uid != owner),
         )
-        Directory(db, owner).import_roles(plan.editors, Role.EDITOR)
+        Directory(db, owner).import_roles(plan.editors, LEGACY_STAFF)
         set_value(db, "legacy_editors", encode(sorted(plan.editors)))
         set_value(db, "migration", "done")
-        set_value(db, "migration_time", now)
+        set_value(db, "migration_time", int(time.time()))
+        for key in ("rollback_requested", "rollback_closed", "mirror_time", "bridge_return"):
+            set_value(db, key, 0)
         set_value(db, "backup", 0)
         queue(
             Outbox(db),
@@ -187,10 +197,16 @@ class Migration:
         return "Начал перенос в фоне. Пока работает старая версия."
 
     async def transfer(self):
+        backed_up = False
         while setting(self.db, "migration") == "running":
             self.source.flush()
             version = self.source.revision
             plan = await asyncio.to_thread(prepare, self.source.saved.copy(), self.owner)
+            if self.source.revision != version:
+                continue
+            if not backed_up:
+                await asyncio.to_thread(backup, self.source.folder.parent)
+                backed_up = True
             async with self.lock:
                 if self.source.revision != version:
                     continue

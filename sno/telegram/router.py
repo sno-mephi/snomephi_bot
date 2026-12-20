@@ -185,6 +185,7 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         "/subscriptions": "subs",
         "/team": "team",
         "/admin": "admin",
+        "/rollback": "rollback",
         "/post": "newpost",
         "/drafts": "drafts",
         "/stats": "stats",
@@ -195,6 +196,9 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return menu(ctx)
     action, _, arguments = ctx.state.partition(":")
     number, _, position = arguments.partition(":")
+    if action == "rollback":
+        ctx.state_to()
+        return ctx.say("Возврат отменён.", [("К редакции", "admin")])
     if action == "mute":
         return topics(ctx, page=int(position))
     if action in ("rolepick", "roles", "revoke", "invite"):

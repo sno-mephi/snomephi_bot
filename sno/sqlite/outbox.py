@@ -15,6 +15,13 @@ class Outbox:
             (chat, method, encode(params), ticket, post),
         )
 
+    def broadcast(self, recipients, method, params, post=None):
+        data = encode(params)
+        self.db.executemany(
+            "INSERT INTO queue(chat,method,payload,post,due) VALUES (?,?,?,?,0)",
+            ((chat, method, data, post) for chat in recipients),
+        )
+
     def show(self, chat, body, after, source):
         # A burst of attachments or taps needs just the last pending screen.
         self.db.execute(

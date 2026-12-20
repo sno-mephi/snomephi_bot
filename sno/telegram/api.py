@@ -5,6 +5,8 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import ClientError
 
+from sno.telegram.limits import validate
+
 SEND = {
     "text": methods.SendMessage,
     "live_photo": methods.SendLivePhoto,
@@ -51,4 +53,8 @@ def keyboard(*rows):
         for row in rows
         if row
     ]
-    return InlineKeyboardMarkup(inline_keyboard=buttons).model_dump(exclude_none=True, exclude_defaults=True)
+    markup = InlineKeyboardMarkup(inline_keyboard=buttons).model_dump(
+        exclude_none=True, exclude_defaults=True
+    )
+    validate({"reply_markup": markup})
+    return markup

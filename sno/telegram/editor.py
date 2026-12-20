@@ -4,7 +4,9 @@ import os
 from sno.application.access import Role
 from sno.application.publishing import Editorial
 from sno.domain import TOPIC_LIMIT, AccessDenied, Post, Unavailable
+from sno.legacy import bridge
 from sno.presentation import MOSCOW, short, stamp
+from sno.sqlite.database import set_value, setting
 from sno.storage import measure
 from sno.telegram.composer import Composition
 from sno.telegram.context import (
@@ -15,6 +17,7 @@ from sno.telegram.context import (
     publish_due,
     queue,
 )
+from sno.telegram.limits import validate
 from sno.telegram.menus import topic_label, topics
 from sno.telegram.scheduling import choose_time, confirm_post, enter_time, schedule_prompt, scheduled_list
 
@@ -47,7 +50,45 @@ def admin_menu(ctx: Context):
         rows.append([("Добавить тему", "addtopic")])
     elif ctx.access.allows(Role.MODERATOR):
         text += "\n\nВ группе СНО откройте /inbox или нажмите «💬 Ответить» под вопросом."
+    if ctx.access.allows(Role.OWNER) and setting(ctx.people.db, "migration_time"):
+        db = ctx.people.db
+        if bridge.available(db, ctx.now):
+            text += f"\n\nВозврат до {stamp(bridge.deadline(db))} МСК"
+            mirror = int(setting(db, "mirror_time", "0"))
+            text += "\nКопия JSON · " + (stamp(mirror) + " МСК" if mirror else "готовится")
+            if mirror and ctx.now - mirror > bridge.INTERVAL * 3:
+                text += " ⚠️ давно не обновлялась"
+            rows.append([("Вернуться к старой версии", "rollback")])
+        else:
+            text += "\n\nСрок возврата истёк. Синхронизация остановлена."
     ctx.say(text, *rows, HOME)
+
+
+def rollback(ctx: Context, action: str, nonce: int):
+    ctx.access.require(Role.OWNER)
+    if not ctx.private:
+        raise AccessDenied
+    db = ctx.people.db
+    if not bridge.available(db, ctx.now):
+        ctx.state_to()
+        return ctx.notice("Срок возврата истёк. Работает новая версия.")
+    if setting(db, "rollback_requested") == "1":
+        return ctx.notice("Возврат уже запрошен.")
+    if action == "rollback":
+        ctx.state_to(f"rollback:{ctx.update_id}")
+        return ctx.say(
+            "Вернуться к старой версии для всех?\n\n"
+            "Перед переключением создам резервную копию. Диалоги встанут на паузу. "
+            "История, файлы и черновики сохранятся. Рассылки по расписанию продолжатся.\n\n"
+            "В старой версии вопросы сразу уходят в беседу. Вернуться к новой можно через /migrate.",
+            [("Подтвердить возврат", f"revert:{ctx.update_id}", "danger")],
+            [("Отмена", "admin")],
+        )
+    if ctx.state != f"rollback:{nonce}":
+        raise Unavailable
+    ctx.state_to()
+    set_value(db, "rollback_requested", 1)
+    ctx.say("Проверяю резервную копию и данные. Сообщу о результате.")
 
 
 def dashboard(ctx: Context):
@@ -199,6 +240,8 @@ def editor_controls(post: Post, body: Composition, can_publish: bool):
 def admin_action(ctx: Context, action, num, extra):
     if action == "admin":
         return admin_menu(ctx)
+    if action in ("rollback", "revert"):
+        return rollback(ctx, action, num)
     require_action(ctx, action)
     if action in ("reviews", "review", "accept", "returnpost"):
         return review_action(ctx, action, num, extra)
@@ -319,6 +362,7 @@ def publish(ctx: Context, num: int, due: int):
         return schedule_prompt(ctx, num, "Выбранное время уже прошло. ")
     ctx.state_to()
     if due:
+        validate(ctx.posts.get(num).payload)
         return ctx.say(
             f"🕒 Пост №{num} запланирован на {stamp(due)} МСК.",
             [("Открыть пост", f"post:{num}"), ("Отложенные", "scheduled")],

@@ -60,7 +60,7 @@ def draft(ctx: Context, num: int, payload=None, file=None):
         actions.insert(0, ("📎 Дослать файл", f"attach:{num}"))
     ctx.say(
         review(current),
-        [("Отправить в тестовую беседу", f"send:{num}:{version}", "primary")],
+        [("Отправить", f"send:{num}:{version}", "primary")],
         actions,
         cancel,
     )

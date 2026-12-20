@@ -23,6 +23,13 @@ class TooLarge(Exception):
     pass
 
 
+class DownloadBuffer(io.BytesIO):
+    def write(self, data, /):
+        if self.tell() + len(data) > LIMIT:
+            raise TooLarge
+        return super().write(data)
+
+
 def attachment(message: Message):
     # Telegram also populates document for GIFs and photo for live photos.
     kind = message.content_type
@@ -161,7 +168,7 @@ async def download_file(bot: Bot, item) -> bytes | None:
         raise TooLarge
     if not info.file_path:
         return None
-    data = io.BytesIO()
+    data = DownloadBuffer()
     await bot.download_file(info.file_path, destination=data)
     size = data.getbuffer().nbytes
     if size > LIMIT:

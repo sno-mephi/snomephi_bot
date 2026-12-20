@@ -4,6 +4,7 @@ import contextlib
 import gzip
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -233,7 +234,7 @@ def check(path):
 def backup(directory, keep=7):
     dest = directory / "backups"
     dest.mkdir(mode=0o700, exist_ok=True)
-    name = time.strftime("sno-%Y%m%d-%H%M%S", time.gmtime())
+    name = time.strftime("sno-%Y%m%d-%H%M%S", time.gmtime()) + f"-{time.time_ns()}"
     archive = dest / (name + ".sqlite.gz")
     with tempfile.TemporaryDirectory(dir=dest) as folder:
         snapshot = Path(folder) / "snapshot"
@@ -249,7 +250,12 @@ def backup(directory, keep=7):
         with packed.open("rb") as stream:
             os.fsync(stream.fileno())
         os.replace(packed, archive)
-    for old in sorted(dest.glob("sno-????????-??????.sqlite.gz"), reverse=True)[keep:]:
+    archives = (
+        path
+        for path in dest.glob("sno-*.sqlite.gz")
+        if re.fullmatch(r"sno-\d{8}-\d{6}(?:-\d+)?\.sqlite\.gz", path.name)
+    )
+    for old in sorted(archives, reverse=True)[keep:]:
         old.unlink(missing_ok=True)
     return archive
 

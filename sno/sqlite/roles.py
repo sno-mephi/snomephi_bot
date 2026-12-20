@@ -9,6 +9,7 @@ from sno.domain import Unavailable
 from sno.sqlite.database import setting
 
 PAGE = 7
+LEGACY_STAFF = Role.EDITOR | Role.MODERATOR
 
 
 class Directory:
@@ -18,7 +19,14 @@ class Directory:
 
     def seed(self, admins: set[int]):
         self.import_roles(admins, Role.ADMIN)
-        self.import_roles(set(json.loads(setting(self.db, "legacy_editors", "[]"))), Role.EDITOR)
+        imported = set(json.loads(setting(self.db, "legacy_editors", "[]")))
+        self.import_roles(imported, LEGACY_STAFF)
+        # Upgrade only untouched automatic grants from an earlier migration.
+        self.db.executemany(
+            """UPDATE staff SET roles=?,version=version+1 WHERE person=? AND version=1 AND roles=?
+               AND NOT EXISTS(SELECT 1 FROM role_changes WHERE person=staff.person)""",
+            ((int(LEGACY_STAFF), uid, int(Role.EDITOR)) for uid in imported if uid != self.owner),
+        )
 
     def import_roles(self, people: set[int], role: Role):
         # Even a profile without permissions has a version after the first manual decision.

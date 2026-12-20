@@ -11,6 +11,7 @@ from sno.sqlite.people import People
 from sno.sqlite.publications import Publications
 from sno.sqlite.roles import Directory
 from sno.telegram.api import keyboard, render
+from sno.telegram.limits import validate
 
 HOME = [("‹ В меню", "home")]
 DEAD = "Эта кнопка уже неактуальна. Откройте /start."
@@ -27,6 +28,7 @@ def message_body(payload, rows):
     _, params = render(payload)
     if rows:
         params["reply_markup"] = keyboard(*rows)
+    validate(params)
     return params
 
 
@@ -46,8 +48,8 @@ def publish_due(publications, outbox, now, *, immediate_id=None, scheduled_id=No
     recipients = 0
     for broadcast in release_due(publications, now, immediate_id or scheduled_id):
         post = broadcast.post
-        for person in broadcast.recipients:
-            queue(outbox, person, post.payload, link_rows(post), post=post.id)
+        method, params = render(message_body(post.payload, link_rows(post)))
+        outbox.broadcast(broadcast.recipients, method, params, post.id)
         if immediate_id == post.id:
             recipients = len(broadcast.recipients)
             continue
@@ -90,7 +92,7 @@ class Context:
     def deny(self):
         text = denial(self.contact)
         if self.source:
-            self.toast = text
+            self.toast = text[:200]
             self.alert = True
         else:
             url = self.contact if self.contact.startswith(("https://", "tg://")) else ""
@@ -110,7 +112,7 @@ class Context:
 
     def notice(self, text):
         if self.source:
-            self.toast = text
+            self.toast = text[:200]
         else:
             self.say(text, HOME if self.private else [])
 
