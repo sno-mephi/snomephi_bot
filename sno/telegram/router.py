@@ -9,7 +9,7 @@ from sno.telegram.context import HOME, Context, link_rows
 from sno.telegram.drafts import change, draft, draft_action
 from sno.telegram.editor import admin_action, admin_text, service
 from sno.telegram.history import navigate
-from sno.telegram.menus import about, feed, menu, topics
+from sno.telegram.menus import about, feed, menu, subscriptions, topics
 from sno.telegram.signatures import (
     choose_signature,
     name_prompt,
@@ -115,14 +115,8 @@ def callback(ctx: Context, data):
         if num:
             service(ctx).draft(num)
         return topics(ctx, num, extra)
-    if action in ("subs", "toggle", "mute"):
-        ctx.state_to()
-        if action == "mute":
-            ctx.people.mute(ctx.user)
-            ctx.notice("Все подписки отключены")
-        if action == "toggle":
-            ctx.people.toggle(ctx.user, num)
-        return topics(ctx, page=extra)
+    if action in ("subs", "toggle", "mute", "unsub"):
+        return subscriptions(ctx, action, num, extra)
     return admin_action(ctx, action, num, extra)
 
 
@@ -201,6 +195,8 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return menu(ctx)
     action, _, arguments = ctx.state.partition(":")
     number, _, position = arguments.partition(":")
+    if action == "mute":
+        return topics(ctx, page=int(position))
     if action in ("rolepick", "roles", "revoke", "invite"):
         ctx.access.require(Role.ADMIN)
         if text == "Отмена":

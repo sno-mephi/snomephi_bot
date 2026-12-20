@@ -73,6 +73,18 @@ class Publications:
         )
         return [post(row) for row in rows]
 
+    def scheduled_count(self, author):
+        return self.db.execute(
+            "SELECT count(*) FROM posts WHERE author=? AND status='scheduled'", (author,)
+        ).fetchone()[0]
+
+    def scheduled(self, author, page):
+        rows = self.db.execute(
+            SELECT_POST + " WHERE p.author=? AND p.status='scheduled' ORDER BY p.due,p.id LIMIT 9 OFFSET ?",
+            (author, page * 8),
+        )
+        return [post(row) for row in rows]
+
     def feed(self):
         rows = self.db.execute(
             SELECT_POST + " WHERE p.status='sent' ORDER BY p.published DESC,p.id DESC LIMIT 10"

@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from sno.domain import TOPIC_LIMIT
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS people(
@@ -102,6 +104,19 @@ TOPICS = (
     "IT",
     "Естественные науки",
 )
+# Existing databases may already use IDs above 10 for imported or custom topics.
+EXTRA_TOPICS = (
+    "Образовательные мероприятия",
+    "Научно-популярные мероприятия",
+    "Экскурсии",
+    "Научные семинары",
+    "Стажировки",
+    "Стипендии",
+    "Хакатоны",
+    "Лаборатории",
+    "Научные статьи",
+    "Вакансии",
+)
 
 
 def encode(value):
@@ -147,6 +162,14 @@ def initialize_history(db):
             END""")
 
 
+def initialize_topics(db):
+    db.executemany("INSERT OR IGNORE INTO topics(id,title) VALUES (?,?)", enumerate(TOPICS, 1))
+    titles = [row[0].strip().casefold() for row in db.execute("SELECT title FROM topics")]
+    missing = [title for title in EXTRA_TOPICS if title.casefold() not in titles]
+    available = max(0, TOPIC_LIMIT - len(titles))
+    db.executemany("INSERT INTO topics(title) VALUES (?)", ((title,) for title in missing[:available]))
+
+
 def initialize(db, bot_id, team_id):
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
@@ -156,7 +179,7 @@ def initialize(db, bot_id, team_id):
             if setting(db, key) != str(value):
                 raise ValueError(f"Database belongs to a different {key}")
         initialize_history(db)
-        db.executemany("INSERT OR IGNORE INTO topics(id,title) VALUES (?,?)", enumerate(TOPICS, 1))
+        initialize_topics(db)
         if any(column["name"] == "topic" for column in db.execute("PRAGMA table_info(posts)")):
             db.execute(
                 "INSERT INTO post_topics(post,topic) SELECT id,topic FROM posts WHERE topic IS NOT NULL"

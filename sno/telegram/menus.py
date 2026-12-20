@@ -8,6 +8,8 @@ from sno.telegram.context import HOME, Context, link_rows
 from sno.telegram.formatting import formatted
 from sno.telegram.signatures import signature
 
+TOPICS_PER_PAGE = 10
+
 
 def menu(ctx: Context):
     ctx.state_to()
@@ -25,10 +27,10 @@ def menu(ctx: Context):
         if dialog
         else [],
         [("👤 Указать имя или ФИО" if uses_profile else "👤 Изменить имя", "name")],
-        [("Задать вопрос", "ask"), ("Мои обращения", "mine")],
-        [("Афиша недели", "week"), ("Новости", "feed")],
-        [("Подписки", "subs"), ("О СНО", "about")],
-        [("Редакция", "admin")] if ctx.access.roles else [],
+        [("💬 Задать вопрос", "ask"), ("Мои обращения", "mine")],
+        [("📅 Афиша недели", "week"), ("Новости", "feed")],
+        [("🔔 Подписки", "subs"), ("О СНО", "about")],
+        [("✍️ Редакция", "admin")] if ctx.access.roles else [],
     )
 
 
@@ -40,7 +42,42 @@ def topic_label(post: Post, *, compact=False) -> str:
     return ", ".join(topic.title for topic in post.topics)
 
 
-def topics(ctx: Context, post=0, page=0, *, changed=None):
+def topic_rows(options, selected, post, page):
+    pair = []
+    for option in options:
+        topic_id, title = option["id"], option["title"]
+        mark = "✓ " if topic_id in selected else ""
+        action = f"aud:{post}:{topic_id}" if post else f"toggle:{topic_id}:{page}"
+        button = (mark + title, action)
+        if len(title) > 18:
+            if pair:
+                yield pair
+                pair = []
+            yield [button]
+        else:
+            pair.append(button)
+            if len(pair) == 2:
+                yield pair
+                pair = []
+    if pair:
+        yield pair
+
+
+def subscriptions(ctx: Context, action: str, num: int, page: int):
+    if action == "mute":
+        return topics(ctx, page=num, confirm=True)
+    if action == "unsub":
+        if ctx.state != f"mute:{num}:{page}":
+            return ctx.notice("Выбор уже изменился. Откройте подписки заново.")
+        ctx.people.mute(ctx.user)
+        ctx.notice("Все подписки отключены")
+    if action == "toggle":
+        title, enabled = ctx.people.toggle(ctx.user, num)
+        ctx.notice(("Включено · " if enabled else "Отключено · ") + title)
+    return topics(ctx, page=page)
+
+
+def topics(ctx: Context, post=0, page=0, *, changed=None, confirm=False):
     options = ctx.people.topics(ctx.user)
     if post:
         draft = ctx.posts.get(post)
@@ -49,38 +86,45 @@ def topics(ctx: Context, post=0, page=0, *, changed=None):
         selected = {topic.id for topic in draft.topics}
     else:
         selected = {option["id"] for option in options if option["person"]}
-    page_size = 5
     if changed:
-        page = next(index for index, option in enumerate(options) if option["id"] == changed) // page_size
-    pages = (len(options) + page_size - 1) // page_size
+        page = (
+            next(index for index, option in enumerate(options) if option["id"] == changed) // TOPICS_PER_PAGE
+        )
+    pages = (len(options) + TOPICS_PER_PAGE - 1) // TOPICS_PER_PAGE
     page = min(page, pages - 1)
-    rows = []
-    for option in options[page * page_size : (page + 1) * page_size]:
-        topic_id = option["id"]
-        mark = "✓ " if topic_id in selected else "○ "
-        action = f"aud:{post}:{topic_id}" if post else f"toggle:{topic_id}:{page}"
-        rows.append([(mark + option["title"], action)])
+    start = page * TOPICS_PER_PAGE
+    rows = topic_rows(options[start : start + TOPICS_PER_PAGE], selected, post, page)
     nav = []
     if page:
         nav.append(("‹ Назад", f"topics:{post}:{page - 1}"))
     if page + 1 < pages:
-        nav.append(("Ещё ›", f"topics:{post}:{page + 1}"))
+        nav.append(("Далее ›", f"topics:{post}:{page + 1}"))
     if post:
         button = "Готово" if selected else "К черновику"
         return ctx.say(
-            f"Темы рассылки · {page + 1}/{pages}\n"
-            f"Выбрано тем — {len(selected)} · получателей — {ctx.posts.audience_size(post)}\n"
-            "Можно выбрать несколько. Каждый получит пост один раз.",
+            formatted(
+                Bold(f"Темы рассылки · {page + 1}/{pages}"),
+                f"\nВыбрано тем — {len(selected)} · получателей — {ctx.posts.audience_size(post)}\n"
+                "Можно выбрать несколько. Каждый получит пост один раз.",
+            ),
             *rows,
             nav,
             [(button, f"post:{post}")],
         )
+    status = f"\nВыбрано {len(selected)} из {len(options)} · сохраняется сразу"
+    controls = [("Отписаться от всех тем…", f"mute:{page}")] if selected else []
+    if confirm and selected:
+        ctx.state_to(f"mute:{ctx.update_id}:{page}")
+        status += "\n\nОтменить все подписки, включая темы на других страницах?"
+        controls = [("Да, отписаться", f"unsub:{ctx.update_id}:{page}"), ("Отмена", f"topics:0:{page}")]
+    else:
+        ctx.state_to()
     ctx.say(
-        f"Подписки · {page + 1}/{pages}\n{len(selected)} из {len(options)} тем выбрано",
+        formatted(Bold(f"🔔 Подписки СНО · {page + 1}/{pages}"), status),
         *rows,
         nav,
-        [("Отключить все", "mute")] if selected else [],
-        HOME,
+        controls,
+        [("← Главное меню", "home")],
     )
 
 

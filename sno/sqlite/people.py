@@ -36,17 +36,19 @@ class People:
         ).fetchall()
 
     def add_topic(self, title):
-        self.db.execute("INSERT OR IGNORE INTO topics(title) VALUES (?)", (title,))
+        self.db.execute("INSERT INTO topics(title) VALUES (?)", (title,))
 
     def mute(self, user):
         self.db.execute("DELETE FROM subscriptions WHERE person=?", (user,))
 
     def toggle(self, user, topic):
-        if not self.db.execute("SELECT 1 FROM topics WHERE id=?", (topic,)).fetchone():
+        row = self.db.execute("SELECT title FROM topics WHERE id=?", (topic,)).fetchone()
+        if not row:
             raise Unavailable
         deleted = self.db.execute("DELETE FROM subscriptions WHERE person=? AND topic=?", (user, topic))
         if not deleted.rowcount:
             self.db.execute("INSERT INTO subscriptions VALUES (?,?)", (user, topic))
+        return row[0], not deleted.rowcount
 
     def audience(self):
         return self.db.execute("""SELECT t.title,count(p.id) FROM topics t

@@ -1,10 +1,9 @@
-import datetime as dt
 import os
 
 from sno.application.access import Role
 from sno.application.publishing import Editorial
-from sno.domain import AccessDenied, Post, Unavailable
-from sno.presentation import MOSCOW, stamp
+from sno.domain import TOPIC_LIMIT, AccessDenied, Post, Unavailable
+from sno.presentation import stamp
 from sno.storage import measure
 from sno.telegram.composer import Composition
 from sno.telegram.context import (
@@ -16,6 +15,7 @@ from sno.telegram.context import (
     queue,
 )
 from sno.telegram.menus import topic_label, topics
+from sno.telegram.scheduling import choose_time, confirm_post, enter_time, schedule_prompt, scheduled_list
 
 
 def service(ctx: Context) -> Editorial:
@@ -35,9 +35,10 @@ def admin_menu(ctx: Context):
         rows.append([("👥 Команда", "team")])
         text += dashboard(ctx)
     if ctx.access.allows(Role.AUTHOR):
-        rows.append([("Создать пост", "newpost"), ("Публикации", "posts")])
+        rows.append([("✍️ Создать пост", "newpost"), ("Публикации", "posts")])
         rows.append([("Мои черновики", "drafts")])
     if ctx.access.allows(Role.EDITOR):
+        rows.append([(f"🕒 Отложенные · {ctx.posts.scheduled_count(ctx.user)}", "scheduled")])
         rows.append([(f"На проверке · {ctx.posts.review_count(ctx.user)}", "reviews")])
     if ctx.access.allows(Role.ANALYST):
         rows.append([("Подписчики", "stats")])
@@ -79,7 +80,7 @@ def publication_list(ctx: Context):
     ctx.say(
         "Публикации · время московское" if rows else "Публикаций пока нет.",
         *rows,
-        [("Создать пост", "newpost")],
+        [("✍️ Создать пост", "newpost")],
         [("‹ Редакция", "admin")],
     )
 
@@ -102,7 +103,7 @@ def draft_list(ctx: Context, page: int):
         "Мои черновики постов" if drafts else "У вас пока нет черновиков постов.",
         *rows,
         nav,
-        [("Создать пост", "newpost")],
+        [("✍️ Создать пост", "newpost")],
         [("‹ Редакция", "admin")],
     )
 
@@ -130,9 +131,10 @@ def editor(ctx: Context, num):
         )
     if post.status == "scheduled":
         return ctx.say(
-            f"Пост №{num} · {topic_label(post)}\nОтправка {stamp(post.due)} МСК.",
-            [("Вернуть в черновики", f"unschedule:{num}")],
+            f"Пост №{num} · {topic_label(post)}\n🕒 Отправка {stamp(post.due)} МСК.\n\nЧтобы отменить отправку или изменить время, верните пост в черновики.",
             view,
+            [("Вернуть в черновики", f"unschedule:{num}")],
+            [("‹ Отложенные", "scheduled")],
             back,
         )
     audience = ctx.posts.audience_size(post.id)
@@ -165,19 +167,8 @@ def editor_controls(post: Post, body: Composition, can_publish: bool):
     if post.topics and not can_publish:
         yield [("Передать редактору", f"submitpost:{number}")]
     if post.topics and can_publish:
-        yield [("Опубликовать", f"now:{number}"), ("Запланировать", f"when:{number}")]
+        yield [("Опубликовать", f"now:{number}"), ("🕒 Запланировать", f"when:{number}")]
     yield [("Удалить черновик", f"remove:{number}")]
-
-
-def confirm_post(ctx: Context, num, due=0):
-    post = service(ctx).draft(num)
-    post.confirmable()
-    ctx.state_to(f"confirm:{num}:{due}")
-    label = f"{stamp(due)} МСК" if due else "сейчас"
-    ctx.say(
-        f"Опубликовать пост №{num} {label}?\nТемы · {topic_label(post)}\nПолучателей — {ctx.posts.audience_size(num)}\n\n{Composition(post.payload).text[:200]}",
-        [("Подтверждаю", f"publish:{num}:{due}"), ("Назад", f"post:{num}")],
-    )
 
 
 def admin_action(ctx: Context, action, num, extra):
@@ -190,6 +181,8 @@ def admin_action(ctx: Context, action, num, extra):
         ctx.state_to()
         lines = [f"{title} — {count}" for title, count in ctx.people.audience()]
         return ctx.say("Подписчики по темам\n\n" + "\n".join(lines), [("‹ Редакция", "admin")])
+    if action == "scheduled":
+        return scheduled_list(ctx, num)
     if action == "drafts":
         return draft_list(ctx, num)
     if action == "addtopic":
@@ -237,10 +230,14 @@ def post_action(ctx: Context, action: str, num: int, extra: int):
     if action == "topic":
         return topics(ctx, num)
     if action == "now":
-        return confirm_post(ctx, num)
+        return confirm_post(ctx, post)
     if action == "publish":
         return publish(ctx, num, extra)
-    if action in ("when", "button", "text", "media", "replace"):
+    if action == "when":
+        return schedule_prompt(ctx, num)
+    if action == "quick":
+        return choose_time(ctx, post, extra)
+    if action in ("button", "text", "media", "replace"):
         return prompt(ctx, post, action, extra)
     if action == "remove":
         return ctx.say(f"Удалить черновик №{num}?", [("Удалить", f"delete:{num}")], back)
@@ -273,7 +270,6 @@ def preview(ctx: Context, post: Post):
 
 def prompt(ctx: Context, post: Post, action: str, position: int):
     prompts = {
-        "when": "Введите московские дату и время, например " + stamp(ctx.now + 86400),
         "button": "Пришлите название и HTTPS-ссылку через |\nНапример, Программа | https://sno.mephi.ru/events",
         "replace": "Пришлите новую версию поста одним сообщением.",
         "text": "Отправьте новый текст. Форматирование Telegram сохранится.",
@@ -295,10 +291,14 @@ def publish(ctx: Context, num: int, due: int):
     try:
         service(ctx).schedule(num, due, ctx.now)
     except ValueError:
-        return ctx.say("Выбранное время уже прошло. Укажите новую дату.", [("К черновику", f"post:{num}")])
+        return schedule_prompt(ctx, num, "Выбранное время уже прошло. ")
     ctx.state_to()
     if due:
-        return ctx.say(f"Пост №{num} запланирован на {stamp(due)} МСК.", [("Публикации", "posts")])
+        return ctx.say(
+            f"🕒 Пост №{num} запланирован на {stamp(due)} МСК.",
+            [("Открыть пост", f"post:{num}"), ("Отложенные", "scheduled")],
+            [("‹ Редакция", "admin")],
+        )
     count = publish_due(ctx.posts, ctx.outbox, ctx.now, immediate_id=num)
     ctx.say(
         f"Пост №{num} опубликован · получателей — {count}",
@@ -311,8 +311,13 @@ def admin_text(ctx: Context, action, num, payload, file, position=0):
     require_action(ctx, action)
     text = payload.get("text", "").strip()
     if action == "addtopic":
-        if not 1 <= len(text) <= 32 or "\n" in text or len(ctx.people.topics(ctx.user)) >= 40:
-            return ctx.say("Нужна одна строка до 32 символов. Лимит — 40 тем.", HOME)
+        if not 1 <= len(text) <= 32 or "\n" in text:
+            return ctx.say("Нужна одна строка до 32 символов.", [("Отменить", "admin")])
+        options = ctx.people.topics(ctx.user)
+        if any(option["title"].strip().casefold() == text.casefold() for option in options):
+            return ctx.say("Такая тема уже есть. Введите другое название.", [("Отменить", "admin")])
+        if len(options) >= TOPIC_LIMIT:
+            return ctx.say(f"Достигнут лимит в {TOPIC_LIMIT} тем.", [("‹ Редакция", "admin")])
         ctx.people.add_topic(text)
         return admin_menu(ctx)
     if action == "newpost":
@@ -320,16 +325,11 @@ def admin_text(ctx: Context, action, num, payload, file, position=0):
         ctx.state_to()
         return topics(ctx, number)
     back = [("К черновику", f"post:{num}")]
-    if action == "when":
-        try:
-            due = dt.datetime.strptime(text, "%d.%m.%Y %H:%M").replace(tzinfo=MOSCOW)
-            if due.timestamp() <= ctx.now:
-                raise ValueError
-        except ValueError:
-            return ctx.say("Нужна будущая дата в формате ДД.ММ.ГГГГ ЧЧ:ММ по Москве.", back)
-        return confirm_post(ctx, num, int(due.timestamp()))
     editorial = service(ctx)
-    body = Composition(editorial.draft(num).payload)
+    post = editorial.draft(num)
+    if action == "when":
+        return enter_time(ctx, post, text)
+    body = Composition(post.payload)
     try:
         if action == "replace":
             editorial.replace(num, payload, file)
@@ -354,7 +354,18 @@ def require_action(ctx: Context, action: str):
         ctx.access.require(Role.ADMIN)
     elif action == "stats":
         ctx.access.require(Role.ANALYST)
-    elif action in ("now", "when", "publish", "unschedule", "reviews", "review", "accept", "returnpost"):
+    elif action in (
+        "now",
+        "when",
+        "quick",
+        "scheduled",
+        "publish",
+        "unschedule",
+        "reviews",
+        "review",
+        "accept",
+        "returnpost",
+    ):
         ctx.access.require(Role.EDITOR)
     else:
         ctx.access.require(Role.AUTHOR)

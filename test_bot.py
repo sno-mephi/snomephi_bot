@@ -1,4 +1,5 @@
 import asyncio
+import datetime as dt
 import json
 import tempfile
 import threading
@@ -17,6 +18,7 @@ from sno.legacy.alerts import scheduled
 from sno.legacy.migration import prepare
 from sno.legacy.runtime import VersionedReceiver
 from sno.legacy.store import migrated
+from sno.presentation import MOSCOW, stamp
 from sno.sqlite.commands import CommandScopes
 from sno.sqlite.database import (
     backup,
@@ -191,6 +193,131 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM posts"))
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=-9876"))
 
+    async def test_subscription_grid_and_safe_unsubscribe(self):
+        await self.update("/subscriptions")
+        grid = self.screen()["reply_markup"]["inline_keyboard"]
+        self.assertEqual([len(row) for row in grid[:5]], [2] * 5)
+        self.assertIn("0 из 20", self.screen()["text"])
+        self.assertNotIn("mute", str(grid))
+        await self.update(self.button("toggle:1:"))
+        self.assertIn("Афиша недели", self.api.calls("answerCallbackQuery")[-1]["text"])
+        await self.update(self.button("topics:0:1"))
+        await self.update(self.button("toggle:13:"))
+        await self.update(self.button("mute:"))
+        old = self.button("unsub:")
+        self.assertIn("2 из 20", self.screen()["text"])
+        await self.update(self.button("topics:0:1"))
+        await self.update(old)
+        self.assertIn("2/2", self.screen()["text"])
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions")[0], 2)
+        await self.update(":mute")
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions")[0], 2)
+        await self.update("отмена")
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+        await self.update(":mute")
+        await self.update(old)
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions")[0], 2)
+        confirm = self.button("unsub:")
+        await self.update(confirm)
+        self.assertFalse(self.one("SELECT 1 FROM subscriptions"))
+        await self.update(":toggle:2")
+        await self.update(confirm)
+        self.assertEqual(self.one("SELECT topic FROM subscriptions")[0], 2)
+
+    async def test_seed_topics_preserves_existing_ids_and_custom_subscriptions(self):
+        self.db.execute("DELETE FROM topics WHERE id>10")
+        self.db.execute("INSERT INTO topics VALUES (11,'Астрофизика'),(12,'стажировки'),(13,'Экскурсии')")
+        await self.update(":toggle:11")
+        initialize(self.db, 999, TEAM)
+        initialize(self.db, 999, TEAM)
+        titles = dict(self.db.execute("SELECT id,title FROM topics"))
+        self.assertEqual(len(titles), 21)
+        self.assertEqual(titles[11], "Астрофизика")
+        self.assertEqual(titles[12], "стажировки")
+        self.assertEqual(titles[13], "Экскурсии")
+        self.assertIn("Хакатоны", titles.values())
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT * FROM subscriptions")], [(STUDENT, 11)])
+        await self.update(":addtopic", ADMIN)
+        await self.update("Стажировки", ADMIN)
+        self.assertIn("уже есть", self.screen(ADMIN)["text"])
+        self.assertEqual(self.one("SELECT count(*) FROM topics")[0], 21)
+
+    async def test_quick_schedule_requires_confirmation_and_survives_restart(self):
+        start = int(dt.datetime(2030, 12, 31, 23, 30, tzinfo=MOSCOW).timestamp())
+        with patch("sno.telegram.updates.time.time", return_value=start):
+            await self.update("/post", ADMIN)
+            await self.update("Зимняя школа", ADMIN)
+            await self.update(":aud:1:1", ADMIN)
+            await self.update(":post:1", ADMIN)
+            await self.update(self.button("when:", ADMIN), ADMIN)
+            await self.update("01.01.2020 10:00", ADMIN)
+            self.assertIn("будущая дата", self.screen(ADMIN)["text"])
+            await self.update(":quick:1:9999999999999999", ADMIN)
+            self.assertIn("недоступно", self.api.calls("answerCallbackQuery")[-1]["text"])
+            await self.update(self.button("quick:1:", ADMIN), ADMIN)
+            self.assertIn("01.01.2031 00:30 МСК", self.screen(ADMIN)["text"])
+            self.assertIn("Подписчиков пока нет", self.screen(ADMIN)["text"])
+            self.assertEqual(Publications(self.db).get(1).status, "draft")
+            await self.update(self.button("publish:", ADMIN), ADMIN)
+            await self.update("/admin", ADMIN)
+            self.assertIn("Отложенные · 1", str(self.screen(ADMIN)))
+            await self.update(self.button("scheduled", ADMIN), ADMIN)
+            await self.update(self.button("post:", ADMIN), ADMIN)
+            await self.update(self.button("unschedule:", ADMIN), ADMIN)
+            self.assertIsNone(Publications(self.db).get(1).due)
+            await self.update(self.button("when:", ADMIN), ADMIN)
+            due = int(dt.datetime(2031, 1, 1, 10, tzinfo=MOSCOW).timestamp())
+            await self.update(self.button(f"quick:1:{due}", ADMIN), ADMIN)
+            self.assertIn(stamp(due), self.screen(ADMIN)["text"])
+            await self.update(self.button("publish:", ADMIN), ADMIN)
+        await self.update(":toggle:1")
+        db = connect(self.directory / "sno.sqlite")
+        self.addCleanup(db.close)
+        initialize(db, 999, TEAM)
+        posts = Publications(db)
+        self.assertEqual(posts.get(1).due, due)
+        with transaction(db):
+            publish_due(posts, Outbox(db), due - 1)
+            self.assertFalse(posts.feed())
+            publish_due(posts, Outbox(db), due)
+            publish_due(posts, Outbox(db), due + 1)
+        self.assertEqual(posts.feed()[0].id, 1)
+        self.assertEqual([r[0] for r in db.execute("SELECT chat FROM queue WHERE post=1")], [STUDENT])
+
+    async def test_expired_time_cannot_publish_immediately(self):
+        await self.update("/post", ADMIN)
+        await self.update("Анонс", ADMIN)
+        await self.update(":aud:1:2", ADMIN)
+        await self.update(":when:1", ADMIN)
+        choice = self.button("quick:1:", ADMIN)
+        due = int(choice.split(":")[-1])
+        with patch("sno.telegram.updates.time.time", return_value=due):
+            await self.update(choice, ADMIN)
+            self.assertIn("уже прошло", self.screen(ADMIN)["text"])
+            await self.update(self.button("quick:1:", ADMIN), ADMIN)
+            confirm = self.button("publish:1:", ADMIN)
+        with patch("sno.telegram.updates.time.time", return_value=int(confirm.split(":")[-1])):
+            await self.update(confirm, ADMIN)
+            self.assertIn("уже прошло", self.screen(ADMIN)["text"])
+            self.assertEqual(Publications(self.db).get(1).status, "draft")
+            self.assertFalse(self.one("SELECT 1 FROM queue WHERE post=1"))
+
+    async def test_scheduled_list_is_personal_and_ordered(self):
+        posts = Publications(self.db)
+        for i in range(23):
+            number = posts.create(ADMIN, {"text": f"Тема {i}"}, None)
+            posts.schedule(number, 4102444800 + i * 60)
+        other = posts.create(33, {"text": "Чужой пост"}, None)
+        posts.schedule(other, 4102444800)
+        await self.update(":scheduled", ADMIN)
+        self.assertEqual(self.button("post:", ADMIN), ":post:1")
+        self.assertNotIn("Чужой пост", str(self.screen(ADMIN)))
+        await self.update(self.button("scheduled:1", ADMIN), ADMIN)
+        self.assertEqual(self.button("post:", ADMIN), ":post:9")
+        await self.update(self.button("scheduled:2", ADMIN), ADMIN)
+        self.assertIn("post:23", str(self.screen(ADMIN)))
+        self.assertNotIn("scheduled:3", str(self.screen(ADMIN)))
+
     async def test_post_with_entities_and_button_schedule(self):
         await self.update(":toggle:1")
         await self.update(":toggle:1", 33)
@@ -211,6 +338,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             publish_due(Publications(self.db), Outbox(self.db), due)
             publish_due(Publications(self.db), Outbox(self.db), due)
         await self.update(":mute", 33)
+        await self.update(self.button("unsub:", 33), 33)
         await self.flush()
         post = self.one("SELECT * FROM queue WHERE post=1 AND chat=?", STUDENT)
         self.assertEqual(post["status"], "done")
@@ -370,30 +498,31 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='failed'"))
 
     async def test_audience_combines_pages_and_checks_remaining_subscriptions(self):
-        for person, selected in ((STUDENT, (1, 8)), (33, (8,)), (44, (1,)), (55, (2,))):
+        for person, selected in ((STUDENT, (1, 13)), (33, (13,)), (44, (1,)), (55, (2,))):
             for topic in selected:
                 await self.update(f":toggle:{topic}", person)
         await self.update("/post", ADMIN)
         await self.update("Афиша по двум темам", ADMIN)
         await self.update(":aud:1:1", ADMIN)
         await self.update(":topics:1:1", ADMIN)
-        await self.update(":aud:1:8", ADMIN)
+        await self.update(":aud:1:13", ADMIN)
         await self.flush()
         body = Outbox(self.db).visible_screen(ADMIN)[1]
         self.assertIn("2/2", body["text"])
         self.assertIn("получателей — 3", body["text"])
         buttons = [button["text"] for row in body["reply_markup"]["inline_keyboard"] for button in row]
-        self.assertIn("✓ Инженерия", buttons)
+        self.assertIn("✓ Экскурсии", buttons)
         self.assertIn("Готово", buttons)
-        await self.update(":aud:1:8", ADMIN)
+        await self.update(":aud:1:13", ADMIN)
         self.assertEqual(Publications(self.db).audience_size(1), 2)
-        await self.update(":aud:1:8", ADMIN)
+        await self.update(":aud:1:13", ADMIN)
         await self.update(":post:1", ADMIN)
         await self.update(":now:1", ADMIN)
         await self.update(":publish:1:0", ADMIN)
         self.assertEqual(self.one("SELECT count(*) FROM queue WHERE post=1")[0], 3)
         await self.update(":toggle:1", STUDENT)
         await self.update(":mute", 33)
+        await self.update(self.button("unsub:", 33), 33)
         await self.flush()
         self.assertEqual(
             dict(self.db.execute("SELECT chat,status FROM queue WHERE post=1")),
@@ -1633,7 +1762,16 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update(":aud:1:1", 33)
         await self.update(":post:1", 33)
         self.assertNotIn("Опубликовать", str(self.screen(33)))
-        for action in (":now:1", ":when:1", ":publish:1:0", ":reviews", ":stats", ":addtopic"):
+        for action in (
+            ":now:1",
+            ":when:1",
+            ":quick:1:1",
+            ":scheduled",
+            ":publish:1:0",
+            ":reviews",
+            ":stats",
+            ":addtopic",
+        ):
             await self.update(action, 33)
             self.assert_denied()
         await self.update(":view:1", 44)

@@ -97,6 +97,9 @@ class Link:
             raise ValueError("Invalid URL")
 
 
+TOPIC_LIMIT = 40
+
+
 @dataclass(frozen=True)
 class Topic:
     id: int
