@@ -1,0 +1,408 @@
+import datetime as dt
+
+from sno.application.access import Role
+from sno.application.publishing import Editorial
+from sno.domain import AccessDenied, Post, Unavailable
+from sno.presentation import MOSCOW, stamp
+from sno.storage import measure
+from sno.telegram.composer import Composition
+from sno.telegram.context import (
+    DEAD,
+    HOME,
+    Context,
+    link_rows,
+    publish_due,
+    queue,
+)
+from sno.telegram.menus import topic_label, topics
+
+
+def service(ctx: Context) -> Editorial:
+    ctx.access.require(Role.AUTHOR)
+    if not ctx.private:
+        raise AccessDenied
+    return Editorial(ctx.posts, ctx.user)
+
+
+def admin_menu(ctx: Context):
+    ctx.state_to()
+    if not ctx.access.roles:
+        raise AccessDenied
+    rows = []
+    text = "Редакция СНО"
+    if ctx.access.allows(Role.ADMIN):
+        rows.append([("👥 Команда", "team")])
+        text += dashboard(ctx)
+    if ctx.access.allows(Role.AUTHOR):
+        rows.append([("Создать пост", "newpost"), ("Публикации", "posts")])
+        rows.append([("Мои черновики", "drafts")])
+    if ctx.access.allows(Role.EDITOR):
+        rows.append([(f"На проверке · {ctx.posts.review_count(ctx.user)}", "reviews")])
+    if ctx.access.allows(Role.ANALYST):
+        rows.append([("Подписчики", "stats")])
+    if ctx.access.allows(Role.ADMIN):
+        rows.append([("Добавить тему", "addtopic")])
+    elif ctx.access.allows(Role.MODERATOR):
+        text += "\n\nВ группе СНО откройте /inbox или нажмите «💬 Ответить» под вопросом."
+    ctx.say(text, *rows, HOME)
+
+
+def dashboard(ctx: Context):
+    count, open_count, failed, backup = ctx.people.dashboard()
+    try:
+        storage = measure(ctx.people.db)
+        space = ("⚠️ " if storage.low(False) else "") + storage.description
+    except OSError:
+        space = "Не удалось проверить свободное место"
+    return (
+        f"\n\nПользователей — {count}\nЖдут ответа — {open_count}\n"
+        f"Ошибок доставки вне рассылок — {failed}\n"
+        f"Последний снимок — {stamp(int(backup)) + ' МСК' if backup else 'готовится'}\n{space}"
+    )
+
+
+def publication_list(ctx: Context):
+    rows = []
+    for p in service(ctx).publications():
+        if p.status == "draft":
+            label = "Черновик"
+        elif p.status == "scheduled":
+            label = stamp(p.due)
+        else:
+            label = "Опубликован"
+        rows.append([(f"№{p.id} · {topic_label(p, compact=True)} · {label}", f"post:{p.id}")])
+    ctx.say(
+        "Публикации · время московское" if rows else "Публикаций пока нет.",
+        *rows,
+        [("Создать пост", "newpost")],
+        [("‹ Редакция", "admin")],
+    )
+
+
+def draft_list(ctx: Context, page: int):
+    drafts = service(ctx).drafts(page)
+    ctx.state_to()
+    rows = []
+    for post in drafts[:8]:
+        title = (
+            " ".join(Composition(post.payload).text.split()) or post.payload.get("name") or topic_label(post)
+        )
+        rows.append([(f"№{post.id} · {title[:34]}", f"post:{post.id}")])
+    nav = []
+    if page:
+        nav.append(("‹ Новее", f"drafts:{page - 1}"))
+    if len(drafts) > 8:
+        nav.append(("Старее ›", f"drafts:{page + 1}"))
+    ctx.say(
+        "Мои черновики постов" if drafts else "У вас пока нет черновиков постов.",
+        *rows,
+        nav,
+        [("Создать пост", "newpost")],
+        [("‹ Редакция", "admin")],
+    )
+
+
+def editor(ctx: Context, num):
+    post = service(ctx).get(num)
+    ctx.state_to(f"editing:{num}" if post.status == "draft" else "")
+    view = [("Посмотреть пост", f"view:{num}")]
+    back = [("‹ Публикации", "posts")]
+    if revision := ctx.posts.review_id(num):
+        return ctx.say(
+            f"Пост №{num} на проверке. Пока редактор его не взял, можно вернуть в черновики.",
+            view,
+            [("Вернуть в черновики", f"withdraw:{num}:{revision}")],
+            back,
+        )
+    if post.status == "sent":
+        counts = ctx.outbox.totals(num)
+        return ctx.say(
+            f"Пост №{num} · {topic_label(post)}\nПринято Telegram — {counts.get('done', 0)}\n"
+            f"Ждут отправки — {counts.get('ready', 0)}\nОшибок — {counts.get('failed', 0)}\n"
+            f"Отписались — {counts.get('skipped', 0)}",
+            view,
+            back,
+        )
+    if post.status == "scheduled":
+        return ctx.say(
+            f"Пост №{num} · {topic_label(post)}\nОтправка {stamp(post.due)} МСК.",
+            [("Вернуть в черновики", f"unschedule:{num}")],
+            view,
+            back,
+        )
+    audience = ctx.posts.audience_size(post.id)
+    body = Composition(post.payload)
+    excerpt = " ".join(body.text.split())[:110] or post.payload.get("name") or "Медиа без подписи"
+    ctx.say(
+        f"Черновик №{num} · {topic_label(post)}\nПолучателей — {audience}\n\n{excerpt}",
+        *editor_controls(post, body, ctx.access.allows(Role.EDITOR)),
+        back,
+    )
+
+
+def editor_controls(post: Post, body: Composition, can_publish: bool):
+    number = post.id
+    media = "Заменить файл" if body.media else "Добавить файл"
+    if body.media and not body.captionable:
+        yield [("Заменить сообщение", f"replace:{number}")]
+    else:
+        yield [("Изменить текст", f"text:{number}"), (media, f"media:{number}")]
+    if body.media and body.text:
+        yield [("Убрать файл", f"detach:{number}")]
+    if body.movable_caption or not body.media:
+        yield [(body.layout_label(), f"layout:{number}")]
+    for position, link in enumerate(post.links, start=1):
+        title = link.label
+        yield [(f"✎ {title}", f"button:{number}:{position}"), ("Удалить", f"unlink:{number}:{position}")]
+    if len(post.links) < 4:
+        yield [("Добавить кнопку", f"button:{number}")]
+    yield [("Предпросмотр", f"view:{number}"), ("Аудитория", f"topic:{number}")]
+    if post.topics and not can_publish:
+        yield [("Передать редактору", f"submitpost:{number}")]
+    if post.topics and can_publish:
+        yield [("Опубликовать", f"now:{number}"), ("Запланировать", f"when:{number}")]
+    yield [("Удалить черновик", f"remove:{number}")]
+
+
+def confirm_post(ctx: Context, num, due=0):
+    post = service(ctx).draft(num)
+    post.confirmable()
+    ctx.state_to(f"confirm:{num}:{due}")
+    label = f"{stamp(due)} МСК" if due else "сейчас"
+    ctx.say(
+        f"Опубликовать пост №{num} {label}?\nТемы · {topic_label(post)}\nПолучателей — {ctx.posts.audience_size(num)}\n\n{Composition(post.payload).text[:200]}",
+        [("Подтверждаю", f"publish:{num}:{due}"), ("Назад", f"post:{num}")],
+    )
+
+
+def admin_action(ctx: Context, action, num, extra):
+    if action == "admin":
+        return admin_menu(ctx)
+    require_action(ctx, action)
+    if action in ("reviews", "review", "accept", "returnpost"):
+        return review_action(ctx, action, num, extra)
+    if action == "stats":
+        ctx.state_to()
+        lines = [f"{title} — {count}" for title, count in ctx.people.audience()]
+        return ctx.say("Подписчики по темам\n\n" + "\n".join(lines), [("‹ Редакция", "admin")])
+    if action == "drafts":
+        return draft_list(ctx, num)
+    if action == "addtopic":
+        ctx.state_to("addtopic")
+        return ctx.say("Введите название новой темы до 32 символов.", [("Отменить", "admin")])
+    if action == "posts":
+        ctx.state_to()
+        return publication_list(ctx)
+    if action == "newpost":
+        ctx.state_to("newpost")
+        return ctx.say(
+            "Пришлите или перешлите пост одним сообщением. Можно приложить файл до 20 МБ.",
+            [("Отменить", "admin")],
+        )
+    return post_action(ctx, action, num, extra)
+
+
+def post_action(ctx: Context, action: str, num: int, extra: int):
+    editorial = service(ctx)
+    if action == "post":
+        return editor(ctx, num)
+    if action == "withdraw":
+        editorial.withdraw(num, extra)
+        return editor(ctx, num)
+    if action == "unschedule":
+        editorial.unschedule(num)
+        return editor(ctx, num)
+    if action == "view":
+        return preview(ctx, editorial.get(num))
+    post = editorial.draft(num)
+    back = [("К черновику", f"post:{num}")]
+    if action == "submitpost":
+        post.confirmable()
+        ctx.state_to(f"handoff:{num}:{ctx.update_id}")
+        return ctx.say(
+            "Передать пост на проверку? Когда редактор возьмёт его в работу, редактировать и публиковать сможет только он.",
+            [("Передать", f"handoff:{num}:{ctx.update_id}")],
+            back,
+        )
+    if action == "handoff":
+        if ctx.state != f"handoff:{num}:{extra}":
+            raise Unavailable
+        editorial.submit(num, ctx.now)
+        return editor(ctx, num)
+    if action == "topic":
+        return topics(ctx, num)
+    if action == "now":
+        return confirm_post(ctx, num)
+    if action == "publish":
+        return publish(ctx, num, extra)
+    if action in ("when", "button", "text", "media", "replace"):
+        return prompt(ctx, post, action, extra)
+    if action == "remove":
+        return ctx.say(f"Удалить черновик №{num}?", [("Удалить", f"delete:{num}")], back)
+    if action == "delete":
+        editorial.delete(num)
+        ctx.state_to()
+        return publication_list(ctx)
+    if action == "aud":
+        editorial.toggle_topic(num, extra)
+        return topics(ctx, num, changed=extra)
+    elif action == "clear":
+        editorial.clear_links(num)
+    elif action == "unlink":
+        editorial.remove_link(num, extra)
+    elif action == "layout":
+        editorial.update_content(num, Composition(post.payload).toggle_layout())
+    elif action == "detach":
+        if not Composition(post.payload).text:
+            raise Unavailable
+        editorial.replace(num, Composition(post.payload).as_text(), None)
+    else:
+        raise Unavailable
+    editor(ctx, num)
+
+
+def preview(ctx: Context, post: Post):
+    ctx.state_to(f"editing:{post.id}" if post.status == "draft" else "")
+    ctx.say(post.payload, *link_rows(post), [("‹ Назад", f"post:{post.id}")])
+
+
+def prompt(ctx: Context, post: Post, action: str, position: int):
+    prompts = {
+        "when": "Введите московские дату и время, например " + stamp(ctx.now + 86400),
+        "button": "Пришлите название и HTTPS-ссылку через |\nНапример, Программа | https://sno.mephi.ru/events",
+        "replace": "Пришлите новую версию поста одним сообщением.",
+        "text": "Отправьте новый текст. Форматирование Telegram сохранится.",
+        "media": "Пришлите один файл до 20 МБ. Если в посте есть текст, он станет подписью.",
+    }
+    message = prompts[action]
+    if action == "button" and position:
+        if position > len(post.links):
+            raise Unavailable
+        link = post.links[position - 1]
+        message += f"\n\nСейчас — {link.label} | {link.url}"
+    ctx.state_to(f"{action}:{post.id}:{position}")
+    ctx.say(message, [("Отменить", f"post:{post.id}")])
+
+
+def publish(ctx: Context, num: int, due: int):
+    if ctx.state != f"confirm:{num}:{due}":
+        return ctx.say(DEAD, HOME)
+    try:
+        service(ctx).schedule(num, due, ctx.now)
+    except ValueError:
+        return ctx.say("Выбранное время уже прошло. Укажите новую дату.", [("К черновику", f"post:{num}")])
+    ctx.state_to()
+    if due:
+        return ctx.say(f"Пост №{num} запланирован на {stamp(due)} МСК.", [("Публикации", "posts")])
+    count = publish_due(ctx.posts, ctx.outbox, ctx.now, immediate_id=num)
+    ctx.say(
+        f"Пост №{num} опубликован · получателей — {count}",
+        [("Доставка", f"post:{num}"), ("К публикациям", "posts")],
+        HOME,
+    )
+
+
+def admin_text(ctx: Context, action, num, payload, file, position=0):
+    require_action(ctx, action)
+    text = payload.get("text", "").strip()
+    if action == "addtopic":
+        if not 1 <= len(text) <= 32 or "\n" in text or len(ctx.people.topics(ctx.user)) >= 40:
+            return ctx.say("Нужна одна строка до 32 символов. Лимит — 40 тем.", HOME)
+        ctx.people.add_topic(text)
+        return admin_menu(ctx)
+    if action == "newpost":
+        number = service(ctx).create(payload, file)
+        ctx.state_to()
+        return topics(ctx, number)
+    back = [("К черновику", f"post:{num}")]
+    if action == "when":
+        try:
+            due = dt.datetime.strptime(text, "%d.%m.%Y %H:%M").replace(tzinfo=MOSCOW)
+            if due.timestamp() <= ctx.now:
+                raise ValueError
+        except ValueError:
+            return ctx.say("Нужна будущая дата в формате ДД.ММ.ГГГГ ЧЧ:ММ по Москве.", back)
+        return confirm_post(ctx, num, int(due.timestamp()))
+    editorial = service(ctx)
+    body = Composition(editorial.draft(num).payload)
+    try:
+        if action == "replace":
+            editorial.replace(num, payload, file)
+        elif action == "text":
+            editorial.update_content(num, body.change_text(payload))
+        elif action == "media":
+            editorial.replace(num, body.change_media(payload), file)
+        elif action == "button":
+            label, _, url = text.partition("|")
+            editorial.save_link(num, label.strip(), url.strip(), position)
+    except ValueError as exc:
+        if action == "button":
+            return ctx.say(
+                "Проверьте формат «Название | https://…». В посте может быть до четырёх ссылок.", back
+            )
+        return ctx.say(str(exc), back)
+    return editor(ctx, num)
+
+
+def require_action(ctx: Context, action: str):
+    if action == "addtopic":
+        ctx.access.require(Role.ADMIN)
+    elif action == "stats":
+        ctx.access.require(Role.ANALYST)
+    elif action in ("now", "when", "publish", "unschedule", "reviews", "review", "accept", "returnpost"):
+        ctx.access.require(Role.EDITOR)
+    else:
+        ctx.access.require(Role.AUTHOR)
+
+
+def review_action(ctx: Context, action: str, num: int, revision: int = 0):
+    editorial = service(ctx)
+    ctx.state_to()
+    if action == "reviews":
+        posts = ctx.posts.reviews(ctx.user, num)
+        rows = []
+        for post in posts[:8]:
+            name = ctx.directory.member(post.author).name
+            rows.append(
+                [
+                    (
+                        f"№{post.id} · {name[:25]} · {topic_label(post, compact=True)}",
+                        f"review:{post.id}:{ctx.posts.review_id(post.id)}",
+                    )
+                ]
+            )
+        nav = []
+        if num:
+            nav.append(("‹ Назад", f"reviews:{num - 1}"))
+        if len(posts) > 8:
+            nav.append(("Далее ›", f"reviews:{num + 1}"))
+        return ctx.say(
+            "Посты на проверке" if posts else "Новых постов на проверке нет.",
+            *rows,
+            nav,
+            [("‹ Редакция", "admin")],
+        )
+    if action == "review":
+        post = editorial.review(num, revision)
+        return ctx.say(
+            post.payload,
+            *link_rows(post),
+            [
+                ("Взять в работу", f"accept:{num}:{revision}"),
+                ("Вернуть автору", f"returnpost:{num}:{revision}"),
+            ],
+            [("‹ На проверке", "reviews")],
+        )
+    accepted = action == "accept"
+    author = editorial.decide(num, revision, accepted)
+    if accepted:
+        queue(ctx.outbox, author, f"Редактор взял пост №{num} в работу.")
+        return editor(ctx, num)
+    queue(
+        ctx.outbox,
+        author,
+        f"Редактор вернул пост №{num} на доработку.",
+        [[("Открыть черновик", f"post:{num}")]],
+    )
+    ctx.notice("Пост возвращён автору")
+    return review_action(ctx, "reviews", 0)

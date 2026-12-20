@@ -1,0 +1,1776 @@
+import asyncio
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.methods import SendMessage
+from aiogram.types import BufferedInputFile, Message, Update
+
+from sno.application.access import Role
+from sno.domain import Link
+from sno.legacy.alerts import scheduled
+from sno.legacy.migration import prepare
+from sno.legacy.runtime import VersionedReceiver
+from sno.legacy.store import migrated
+from sno.sqlite.commands import CommandScopes
+from sno.sqlite.database import (
+    backup,
+    connect,
+    initialize,
+    restore,
+    setting,
+    transaction,
+)
+from sno.sqlite.outbox import Outbox
+from sno.sqlite.publications import Publications
+from sno.storage import GIB, Storage, measure
+from sno.telegram.commands import CommandMenus
+from sno.telegram.context import publish_due
+from sno.telegram.delivery import deliver, now
+from sno.telegram.storage import check_storage
+from sno.telegram.updates import Receiver
+
+TEAM = -123
+ADMIN = 22
+STUDENT = 11
+DOC = {
+    "document": {"file_id": "file1", "file_unique_id": "uid1", "file_name": "project.pdf"},
+    "caption": "Моя работа",
+}
+
+
+class FakeTelegram(Bot):
+    def __init__(self):
+        super().__init__("999:offline")
+        self.sent = []
+        self.documents = []
+        self.failure = None
+        self.counter = 200
+
+    async def __call__(self, method, request_timeout=None):
+        if self.failure:
+            raise self.failure
+        name = method.__api_method__
+        if name == "sendDocument" and isinstance(method.document, BufferedInputFile):
+            self.documents.append((method.chat_id, method.document.filename, method.document.data.decode()))
+        params = method.model_dump(exclude_none=True, exclude_defaults=True)
+        if name in ("setMyCommands", "deleteMyCommands"):
+            self.sent.append((name, method.model_dump(exclude_none=True)))
+            return True
+        self.sent.append((name, params))
+        if name in ("deleteMessage", "answerCallbackQuery"):
+            return True
+        self.counter += 1
+        return Message.model_validate(
+            {
+                "message_id": params.get("message_id", self.counter),
+                "date": 1,
+                "chat": {"id": params["chat_id"], "type": "private"},
+            }
+        )
+
+    async def get_file(self, file_id, **kwargs):
+        from aiogram.types import File
+
+        return File(file_id=file_id, file_unique_id="fixture", file_path="fixture")
+
+    async def download_file(self, file_path, destination, **kwargs):
+        destination.write(b"pdf fixture")
+
+    def calls(self, name):
+        return [params for method, params in self.sent if method == name]
+
+
+class Flow(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+        self.db = connect(self.directory / "sno.sqlite")
+        self.addCleanup(self.db.close)
+        initialize(self.db, 999, TEAM)
+        self.api = FakeTelegram()
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo")
+        self.menus = CommandMenus(CommandScopes(self.db), TEAM, {ADMIN})
+        self.seq = 0
+
+    def one(self, sql, *params):
+        return self.db.execute(sql, params).fetchone()
+
+    async def update(self, content, user=STUDENT, chat=None, ref=None, source=None):
+        self.seq += 1
+        actor = {
+            "id": user,
+            "first_name": "Demo",
+            "last_name": "Example",
+            "username": "demo_user",
+            "is_bot": False,
+        }
+        message = {
+            "message_id": source or self.seq,
+            "date": 1,
+            "from": actor,
+            "chat": {"id": chat or user, "type": "supergroup" if chat else "private"},
+        }
+        if ref:
+            message["reply_to_message"] = {"message_id": ref, "date": 1, "chat": message["chat"]}
+        update = {"update_id": self.seq}
+        if isinstance(content, str) and content.startswith(":"):
+            update["callback_query"] = {
+                "data": content[1:],
+                "chat_instance": "test",
+                "message": message,
+                "from": actor,
+                "id": str(self.seq),
+            }
+        else:
+            message.update({"text": content} if isinstance(content, str) else content)
+            update["message"] = message
+        parsed = Update.model_validate(update, context={"bot": self.api})
+        await self.receiver.receive(self.api, parsed)
+        return parsed
+
+    def screen(self, user=STUDENT):
+        row = self.one("SELECT payload FROM queue WHERE chat=? AND method='screen' ORDER BY id DESC", user)
+        return json.loads(row[0])["body"]
+
+    def button(self, prefix, user=STUDENT):
+        for row in self.screen(user)["reply_markup"]["inline_keyboard"]:
+            for button in row:
+                if button.get("callback_data", "").startswith(prefix):
+                    return ":" + button["callback_data"]
+        self.fail(f"No button {prefix}")
+
+    async def flush(self):
+        for job in self.db.execute("SELECT * FROM queue WHERE status='ready' ORDER BY id").fetchall():
+            await deliver(self.db, self.api, job, TEAM)
+
+    async def test_confirmed_ticket_group_reply_and_version(self):
+        await self.update("/start")
+        await self.update(":subject:0")
+        await self.update("Новая презентация")
+        await self.update(DOC)
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=?", TEAM))
+        confirmation = self.button("send:")
+        update = await self.update(confirmation)
+        await self.receiver.receive(self.api, update)
+        await self.update(confirmation)
+        await self.flush()
+        self.assertEqual(self.one("SELECT count(*) FROM queue WHERE chat=?", TEAM)[0], 2)
+        card = self.one("SELECT * FROM queue WHERE chat=? ORDER BY id", TEAM)
+        self.assertIn("Demo Example @demo_user", card["payload"])
+        ref = self.one("SELECT message FROM queue WHERE chat=? AND method='sendDocument'", TEAM)[0]
+        await self.update("Принято!", ADMIN, TEAM, ref)
+        await self.update(":answer:3", 33, TEAM)
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "open")
+        await self.update(":answer:3", ADMIN, TEAM)
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "answered")
+        self.assertTrue(self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%Принято!%'", STUDENT))
+        await self.update(":write:1")
+        await self.update(DOC)
+        await self.update(self.button("send:"))
+        self.assertEqual(self.one("SELECT count(*) FROM entries WHERE ticket=1")[0], 4)
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 1)
+        await self.update(":close:1", ADMIN, TEAM)
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "closed")
+
+    async def test_isolation(self):
+        await self.update("Тайный вопрос")
+        await self.update(self.button("send:"))
+        await self.update(":thread:1", 33)
+        await self.update(":close:1", 33)
+        await self.update(":close:1", ADMIN, -9876)
+        await self.update(":newpost")
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=33 AND payload LIKE '%Тайный%'"))
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "open")
+        self.assertFalse(self.one("SELECT 1 FROM posts"))
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=-9876"))
+
+    async def test_post_with_entities_and_button_schedule(self):
+        await self.update(":toggle:1")
+        await self.update(":toggle:1", 33)
+        await self.update("/post", ADMIN)
+        entity = {"type": "bold", "offset": 3, "length": 5}
+        await self.update({"text": "📅 Афиша", "entities": [entity]}, ADMIN)
+        await self.update(":aud:1:1", ADMIN)
+        await self.update(":button:1", ADMIN)
+        await self.update("Сайт | https://sno.mephi.ru", ADMIN)
+        await self.update(":when:1", ADMIN)
+        await self.update("30.12.2099 18:00", ADMIN)
+        due = int(self.one("SELECT state FROM people WHERE id=?", ADMIN)[0].split(":")[-1])
+        await self.update(f":publish:1:{due}", ADMIN)
+        with transaction(self.db):
+            publish_due(Publications(self.db), Outbox(self.db), now())
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE post=1"))
+        with transaction(self.db):
+            publish_due(Publications(self.db), Outbox(self.db), due)
+            publish_due(Publications(self.db), Outbox(self.db), due)
+        await self.update(":mute", 33)
+        await self.flush()
+        post = self.one("SELECT * FROM queue WHERE post=1 AND chat=?", STUDENT)
+        self.assertEqual(post["status"], "done")
+        body = json.loads(post["payload"])
+        self.assertEqual(body["entities"], [entity])
+        self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["url"], "https://sno.mephi.ru")
+        self.assertEqual(self.one("SELECT status FROM queue WHERE post=1 AND chat=33")[0], "skipped")
+        self.assertEqual(self.one("SELECT count(*) FROM queue WHERE post=1")[0], 2)
+
+    async def test_backup_restore_and_retry(self):
+        await self.update(DOC)
+        await self.update(self.button("send:"))
+        job = self.one("SELECT * FROM queue WHERE chat=?", TEAM)
+        self.api.failure = TelegramRetryAfter(SendMessage(chat_id=TEAM, text="x"), "flood control", 120)
+        await deliver(self.db, self.api, job, TEAM)
+        archive = backup(self.directory)
+        dest = self.directory / "new"
+        path = restore(archive, dest)
+        restored = connect(path)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.execute("SELECT content FROM files").fetchone()[0], b"pdf fixture")
+        self.assertEqual(setting(restored, "offset"), "3")
+        retry = restored.execute("SELECT * FROM queue WHERE id=?", (job["id"],)).fetchone()
+        self.assertEqual(retry["status"], "ready")
+        self.assertGreater(retry["due"], now() + 100)
+        with self.assertRaises(FileExistsError):
+            restore(archive, dest)
+        with self.assertRaises(ValueError):
+            initialize(restored, 999, -999)
+
+    async def test_cancel_draft_and_state(self):
+        await self.update(":alias")
+        await self.update("М.")
+        await self.update("Материалы")
+        await self.update(DOC)
+        await self.update(":preview:1")
+        self.assertEqual(self.one("SELECT alias FROM cases")[0], "М.")
+        await self.update(":discard:1")
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+        self.assertFalse(self.one("SELECT 1 FROM entries"))
+        self.assertFalse(self.one("SELECT 1 FROM files"))
+
+    async def test_composer_preserves_text_entities_files_and_individual_links(self):
+        async def edit(message):
+            await self.update(message, ADMIN)
+
+        await edit("/post")
+        await edit({"text": "Афиша", "entities": [{"type": "bold", "offset": 0, "length": 5}]})
+        await edit(":aud:1:1")
+        await edit(":media:1")
+        await edit({"photo": [{"file_id": "photo", "file_unique_id": "p", "width": 10, "height": 10}]})
+        await edit(":layout:1")
+        await edit(":button:1")
+        await edit("Открыть | https://sno.mephi.ru")
+        await edit(":button:1")
+        await edit("Вторая | https://mephi.ru")
+        await edit(":button:1:2")
+        await edit("Афиша | https://sno.mephi.ru/events")
+        await edit(":unlink:1:1")
+        await edit(":view:1")
+        post = Publications(self.db).get(1)
+        self.assertEqual(post.links, (Link("Афиша", "https://sno.mephi.ru/events"),))
+        self.assertTrue(post.payload["show_caption_above_media"])
+        self.assertEqual(post.payload["caption_entities"][0]["type"], "bold")
+        await edit(":text:1")
+        await edit("Другая подпись")
+        self.assertEqual(Publications(self.db).get(1).payload["photo"], "photo")
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 1)
+        await edit(":detach:1")
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 0)
+        await edit(":layout:1")
+        post = Publications(self.db).get(1)
+        self.assertTrue(post.payload["link_preview_options"]["is_disabled"])
+        self.assertEqual(post.payload["text"], "Другая подпись")
+
+    async def test_week_and_news_only_show_confirmed_posts(self):
+        await self.update("/post", ADMIN)
+        await self.update("Афиша текущей недели", ADMIN)
+        await self.update(":aud:1:1", ADMIN)
+        await self.update(":read:1")
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%текущей%'", STUDENT))
+        await self.update(":now:1", ADMIN)
+        await self.update(":publish:1:0", ADMIN)
+        await self.update("/week")
+        await self.update("/news")
+        await self.update(":read:1")
+        self.assertEqual(
+            self.one("SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%текущей%'", STUDENT)[0], 2
+        )
+        await self.update(":remove:1", ADMIN)
+        self.assertEqual(Publications(self.db).get(1).status, "sent")
+
+    async def test_delivery_is_scoped_to_one_group_and_one_responder(self):
+        await self.update("Мой вопрос")
+        await self.update(self.button("send:"))
+        await self.update("/inbox", ADMIN, TEAM)
+        await self.update(":take:1", ADMIN, TEAM)
+        await self.update(":take:1", 33, TEAM)
+        await self.update(":thread:1", 33, -999)
+        await self.update("/inbox", 33, -999)
+        await self.update(":mine")
+        await self.update(":case:1")
+        self.assertEqual(self.one("SELECT assigned FROM cases")[0], ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=-999"))
+        self.assertTrue(self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%в работе%'", STUDENT))
+
+    async def test_screenshot_path_reuses_one_menu(self):
+        await self.update("/start")
+        await self.flush()
+        panel = self.api.calls("sendMessage")[0]
+        self.assertIn("СНО", panel["text"])
+        for action in (":mine", ":ask", ":home", ":subs", ":toggle:2:0", ":home"):
+            await self.update(action, source=201)
+            await self.flush()
+        self.assertEqual(len(self.api.calls("sendMessage")), 1)
+        edits = self.api.calls("editMessageText")
+        self.assertEqual(len(edits), 6)
+        self.assertTrue(all(call["message_id"] == 201 for call in edits))
+        self.assertEqual(len(self.api.calls("answerCallbackQuery")), 6)
+        self.assertEqual(len(self.api.calls("deleteMessage")), 0)
+
+    async def test_screen_recovery_and_burst(self):
+        await self.update("/start")
+        await self.flush()
+        await self.update("Материалы", source=202)
+        await self.update(DOC, source=203)
+        await self.update("Новая версия", source=204)
+        await self.flush()
+        self.assertEqual(len(self.api.calls("sendMessage")), 2)
+        self.assertEqual(self.api.calls("deleteMessage")[0]["message_id"], 201)
+        screen_id = Outbox(self.db).visible_screen(STUDENT)[0]
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo")
+        await self.update(":preview:1", source=screen_id)
+        await self.flush()
+        self.assertEqual(len(self.api.calls("sendMessage")), 2)
+        self.assertIn("Новая версия", Outbox(self.db).visible_screen(STUDENT)[1]["text"])
+        self.assertEqual(self.api.calls("sendDocument"), [])
+
+    async def test_missing_screen_recreates_and_noop_is_silent(self):
+        await self.update("/start")
+        await self.flush()
+        await self.update(":home", source=201)
+        await self.flush()
+        self.assertEqual(self.api.calls("editMessageText"), [])
+        await self.update(":mine", source=201)
+        original = self.api.edit_message_text
+
+        async def missing(**kwargs):
+            raise TelegramBadRequest(
+                SendMessage(chat_id=STUDENT, text="x"), "Bad Request: message to edit not found"
+            )
+
+        self.api.edit_message_text = missing
+        await self.flush()
+        self.api.edit_message_text = original
+        self.assertEqual(len(self.api.calls("sendMessage")), 2)
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='failed'"))
+
+    async def test_audience_combines_pages_and_checks_remaining_subscriptions(self):
+        for person, selected in ((STUDENT, (1, 8)), (33, (8,)), (44, (1,)), (55, (2,))):
+            for topic in selected:
+                await self.update(f":toggle:{topic}", person)
+        await self.update("/post", ADMIN)
+        await self.update("Афиша по двум темам", ADMIN)
+        await self.update(":aud:1:1", ADMIN)
+        await self.update(":topics:1:1", ADMIN)
+        await self.update(":aud:1:8", ADMIN)
+        await self.flush()
+        body = Outbox(self.db).visible_screen(ADMIN)[1]
+        self.assertIn("2/2", body["text"])
+        self.assertIn("получателей — 3", body["text"])
+        buttons = [button["text"] for row in body["reply_markup"]["inline_keyboard"] for button in row]
+        self.assertIn("✓ Инженерия", buttons)
+        self.assertIn("Готово", buttons)
+        await self.update(":aud:1:8", ADMIN)
+        self.assertEqual(Publications(self.db).audience_size(1), 2)
+        await self.update(":aud:1:8", ADMIN)
+        await self.update(":post:1", ADMIN)
+        await self.update(":now:1", ADMIN)
+        await self.update(":publish:1:0", ADMIN)
+        self.assertEqual(self.one("SELECT count(*) FROM queue WHERE post=1")[0], 3)
+        await self.update(":toggle:1", STUDENT)
+        await self.update(":mute", 33)
+        await self.flush()
+        self.assertEqual(
+            dict(self.db.execute("SELECT chat,status FROM queue WHERE post=1")),
+            {STUDENT: "done", 33: "skipped", 44: "done"},
+        )
+        self.assertEqual(len(Publications(self.db).feed()), 1)
+        self.assertEqual(Publications(self.db).weekly(0).id, 1)
+
+    async def test_topic_selection_survives_migration_and_restart(self):
+        self.db.execute("ALTER TABLE posts ADD COLUMN topic INTEGER REFERENCES topics")
+        self.db.execute("""INSERT INTO posts(author,payload,topic,status,due)
+                           VALUES (22,'{}',4,'scheduled',9999999999),(22,'{}',1,'draft',NULL)""")
+        initialize(self.db, 999, TEAM)
+        posts = Publications(self.db)
+        self.assertEqual([topic.id for topic in posts.get(1).topics], [4])
+        await self.update(":aud:1:2", ADMIN)
+        self.assertEqual([topic.id for topic in posts.get(1).topics], [4])
+        await self.update(":aud:2:1", ADMIN)
+        initialize(self.db, 999, TEAM)
+        self.assertFalse(posts.get(2).topics)
+        await self.update(":now:2", ADMIN)
+        self.assertEqual(posts.get(2).status, "draft")
+
+    async def open_chat(self):
+        await self.update("Материалы конференции")
+        await self.update(self.button("send:"))
+        await self.flush()
+        ref = Outbox(self.db).card(TEAM, 1)
+        await self.update(":talk:1", ADMIN, TEAM, source=ref)
+        self.assertEqual(self.api.calls("answerCallbackQuery")[-1]["url"], "https://t.me/demo?start=talk_1")
+        await self.update("/start talk_1", ADMIN)
+        self.assertIn("Материалы конференции", self.screen(ADMIN)["text"])
+        await self.update(self.button("begin:", ADMIN), ADMIN)
+        await self.flush()
+        return ref
+
+    async def test_private_dialog_two_people_pause_restart_close(self):
+        ref = await self.open_chat()
+        self.assertEqual(self.api.calls("editMessageReplyMarkup")[-1]["message_id"], ref)
+        await self.update(":resume:1")
+        await self.flush()
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo")
+        self.api.sent.clear()
+        await self.update("Уточните дату", ADMIN)
+        await self.update(DOC)
+        await self.flush()
+        messages = self.api.calls("sendMessage")
+        self.assertEqual([(m["chat_id"], m["text"]) for m in messages], [(STUDENT, "Уточните дату")])
+        self.assertNotIn("reply_markup", messages[0])
+        self.assertEqual(self.api.calls("sendDocument")[0]["chat_id"], ADMIN)
+        self.assertEqual(self.one("SELECT count(*) FROM entries WHERE draft=0")[0], 3)
+        await self.update("/post", ADMIN)
+        await self.update("Секретный черновик", ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE payload LIKE '%Секретный%'"))
+        await self.update("/chat", ADMIN)
+        await self.update("/end")
+        await self.update(self.button("finish:"))
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "closed")
+        await self.update("Новый вопрос", ADMIN)
+        self.assertEqual(self.one("SELECT status FROM cases WHERE id=2")[0], "draft")
+        await self.flush()
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='failed'"))
+
+    async def test_invites_are_bound_to_team_user_and_expire(self):
+        await self.update("Только для команды")
+        await self.update(self.button("send:"))
+        await self.flush()
+        ref = Outbox(self.db).card(TEAM, 1)
+        await self.update(":talk:1", STUDENT, TEAM, source=ref)
+        await self.update(":talk:1", 33, -9876, source=ref)
+        await self.update(":talk:1", ADMIN, TEAM, source=ref)
+        await self.update("/start talk_1", 33)
+        await self.update(":begin:1", 33)
+        await self.update(":resume:1", 33)
+        self.assertNotIn("Только для команды", self.screen(33)["text"])
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.db.execute("UPDATE invitations SET expires=0")
+        await self.update(":begin:1", ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.receiver.directory.import_roles({33}, Role.MODERATOR)
+        for person in (33, ADMIN):
+            await self.update(":talk:1", person, TEAM, source=ref)
+            await self.update("/chat", person)
+        for person in (33, ADMIN):
+            await self.update(":begin:1", person)
+        self.assertEqual(self.one("SELECT responder FROM dialogs")[0], 33)
+        await self.update(":close:1", ADMIN, TEAM, source=ref)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertEqual(self.one("SELECT state FROM people WHERE id=33")[0], "")
+
+    async def test_native_reply_pause_and_idle_timeout(self):
+        await self.open_chat()
+        message = self.one("SELECT message FROM queue WHERE chat=? AND ticket=1", STUDENT)[0]
+        await self.update("Первый ответ", ref=message)
+        await self.update("Второй ответ")
+        self.assertEqual(self.one("SELECT count(*) FROM entries WHERE side='student' AND draft=0")[0], 3)
+        self.db.execute("UPDATE people SET state='live:1:1' WHERE id=?", (STUDENT,))
+        await self.update("После паузы")
+        self.assertIn("не отправлено", self.screen()["text"])
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE draft=0 AND payload LIKE '%После паузы%'"))
+        await self.update("/chat")
+        await self.update("/menu")
+        self.assertIn("на паузе", self.screen()["text"])
+        await self.update("Не пересылать")
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE draft=0 AND payload LIKE '%Не пересылать%'"))
+
+    async def test_review_caption_edit_file_removal_and_version(self):
+        await self.update(DOC)
+        previous = self.button("send:")
+        review = self.screen()
+        self.assertIn("📎 project.pdf · 11 Б", review["text"])
+        self.assertIn("Моя работа", review["text"])
+        self.assertNotIn("Файл 1", review["text"])
+        self.assertEqual(review["reply_markup"]["inline_keyboard"][0][0]["style"], "primary")
+        await self.update(self.button("revise:"))
+        await self.update(self.button("reword:"))
+        await self.update({"text": "📚 Новая", "entities": [{"type": "bold", "offset": 3, "length": 5}]})
+        await self.update(previous)
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=?", TEAM))
+        await self.update(":refile:1:1", 33)
+        self.assertEqual(self.one("SELECT state FROM people WHERE id=33")[0], "")
+        await self.update(":refile:1:1")
+        await self.update({"document": {"file_id": "new", "file_unique_id": "newid", "file_name": "new.pdf"}})
+        self.assertIn("Новая", self.screen()["text"])
+        self.assertFalse(self.one("SELECT 1 FROM files WHERE uid='uid1'"))
+        await self.update("Лишнее")
+        await self.update(":omit:1:2")
+        await self.update(self.button("send:"))
+        await self.flush()
+        send = self.api.calls("sendDocument")[0]
+        self.assertEqual(send["document"], "new")
+        self.assertNotIn("Лишнее", send["caption"])
+        self.assertIn("Новая", send["caption"])
+        offset = send["caption_entities"][-1]["offset"]
+        self.assertEqual(send["caption"].encode("utf-16-le")[offset * 2 :].decode("utf-16-le"), "Новая")
+        self.assertEqual(self.one("SELECT count(*) FROM queue WHERE chat=?", TEAM)[0], 1)
+        await self.update(":omit:1:1")
+        self.assertEqual(self.one("SELECT count(*) FROM entries")[0], 1)
+
+    async def test_signature_is_previewed_optional_and_frozen_after_submit(self):
+        await self.update("Первый вопрос")
+        self.assertIn("Demo Example @demo_user", self.screen()["text"])
+        await self.update(self.button("alias:"))
+        await self.update(self.button("reset:"))
+        self.assertNotIn("demo_user", self.screen()["text"])
+        await self.update(self.button("send:"))
+        await self.update("Второй вопрос")
+        self.assertIn("Без имени", self.screen()["text"])
+        await self.update(self.button("alias:"))
+        await self.update("Иванов Иван Иванович")
+        self.assertIn("Иванов Иван Иванович", self.screen()["text"])
+        await self.update(self.button("send:"))
+        await self.update(":profile:1")
+        self.assertEqual(self.one("SELECT alias FROM cases WHERE id=1")[0], "")
+        self.assertEqual(self.one("SELECT alias FROM cases WHERE id=2")[0], "Иванов Иван Иванович")
+        await self.flush()
+        cards = [x["text"] for x in self.api.calls("sendMessage") if x["chat_id"] == TEAM]
+        self.assertIn("Без имени", cards[0])
+        self.assertIn("Иванов Иван Иванович", cards[1])
+        self.assertNotIn("demo_user", "".join(cards))
+
+    async def test_overflow_clips_only_preview_and_replaces_text(self):
+        await self.update("Первый текст")
+        await self.update(self.button("revise:"))
+        await self.update("Новый текст")
+        self.assertIn("Новый текст", self.screen()["text"])
+        for _ in range(10):
+            await self.update("⚡" * 4096)
+        self.assertLess(len(self.screen()["text"]), 4096)
+        self.assertIn("не добавлено", self.screen()["text"])
+        await self.update(self.button("send:"))
+        self.assertEqual(self.one("SELECT count(*) FROM entries")[0], 10)
+        self.assertEqual(len(json.loads(self.one("SELECT payload FROM entries WHERE id=2")[0])["text"]), 4096)
+
+    async def test_unjoined_student_can_confirm_without_retyping(self):
+        await self.open_chat()
+        await self.update("Уточнение до входа")
+        old = self.button("release:")
+        await self.update(DOC)
+        await self.update(old)
+        await self.update(":thread:1", ADMIN, TEAM)
+        self.assertFalse(
+            self.one(
+                "SELECT 1 FROM queue WHERE chat IN (?,?) AND payload LIKE '%Уточнение до входа%'", TEAM, ADMIN
+            )
+        )
+        await self.update(self.button("release:"))
+        await self.update(old)
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE side='held'"))
+        self.assertEqual(self.one("SELECT count(*) FROM entries WHERE side='student' AND draft=0")[0], 3)
+        await self.flush()
+        self.assertEqual(self.api.calls("sendDocument")[-1]["chat_id"], ADMIN)
+        self.assertEqual(
+            self.one(
+                "SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%Уточнение до входа%'", ADMIN
+            )[0],
+            1,
+        )
+
+    async def test_optional_name_on_welcome_without_registration(self):
+        await self.update("/start")
+        self.assertIn("ФИО", self.screen()["text"])
+        self.assertIn("Demo Example @demo_user", self.screen()["text"])
+        await self.update(self.button("name"))
+        await self.update("Петров Пётр Сергеевич")
+        self.assertIn("Петров Пётр Сергеевич", self.screen()["text"])
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+        await self.update("Как попасть в кружок?")
+        self.assertIn("Петров Пётр Сергеевич", self.screen()["text"])
+        await self.update("/name")
+        await self.update(self.button("hidename"))
+        await self.update("Второй вопрос")
+        self.assertIn("Без имени", self.screen()["text"])
+        await self.update("/name")
+        await self.update(self.button("usename"))
+        self.assertIn("@demo_user", self.screen()["text"])
+        await self.update("/start", 33)
+        await self.update("Вопрос без регистрации", 33)
+        self.assertIn("Вопрос без регистрации", self.screen(33)["text"])
+
+    async def test_live_keyboard_pause_resume_and_close(self):
+        await self.open_chat()
+        await self.update(":resume:1")
+        await self.flush()
+        for person in (STUDENT, ADMIN):
+            panel = self.screen(person)
+            self.assertTrue(panel["reply_markup"]["is_persistent"])
+            self.assertEqual(
+                [b["text"] for b in panel["reply_markup"]["keyboard"][0]], ["⏸ Пауза", "Завершить диалог"]
+            )
+        await self.update("⏸ Пауза", ADMIN, source=305)
+        self.assertEqual(self.screen(ADMIN)["reply_markup"]["keyboard"][0][0]["text"], "▶ Продолжить")
+        await self.flush()
+        await self.update("▶ Продолжить", ADMIN, source=306)
+        await self.flush()
+        await self.update("Завершить диалог", ADMIN, source=307)
+        await self.flush()
+        self.assertTrue(self.one("SELECT 1 FROM dialogs"))
+        await self.update(self.button("resume", ADMIN), ADMIN)
+        await self.flush()
+        self.assertTrue(self.screen(ADMIN)["reply_markup"]["is_persistent"])
+        await self.update("Завершить диалог")
+        await self.flush()
+        await self.update(self.button("finish"))
+        await self.flush()
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertEqual(self.one("SELECT count(*) FROM entries")[0], 1)
+        self.assertEqual(self.screen()["reply_markup"], {"remove_keyboard": True})
+        peer = self.one("SELECT payload FROM queue WHERE chat=? AND ticket=1 ORDER BY id DESC", ADMIN)
+        self.assertTrue(json.loads(peer["payload"])["reply_markup"]["remove_keyboard"])
+        for call in self.api.calls("editMessageText"):
+            self.assertNotIn("keyboard", call.get("reply_markup", {}))
+            self.assertNotIn("remove_keyboard", call.get("reply_markup", {}))
+
+    async def test_native_video_notes_stickers_gif_and_live_photo(self):
+        await self.open_chat()
+        await self.update(":resume:1")
+        await self.flush()
+        self.api.sent.clear()
+        note = {"file_id": "note", "file_unique_id": "n", "length": 240, "duration": 3}
+        await self.update({"video_note": note})
+        await self.update({"video_note": note}, ADMIN)
+        await self.update(
+            {
+                "sticker": {
+                    "file_id": "st",
+                    "file_unique_id": "s",
+                    "width": 512,
+                    "height": 512,
+                    "type": "regular",
+                    "is_video": True,
+                    "is_animated": False,
+                    "emoji": "😀",
+                }
+            }
+        )
+        await self.update(
+            {
+                "animation": {
+                    "file_id": "gif",
+                    "file_unique_id": "g",
+                    "duration": 5,
+                    "width": 200,
+                    "height": 100,
+                },
+                "document": DOC["document"],
+                "caption": "Тест GIF",
+                "has_media_spoiler": True,
+            },
+            ADMIN,
+        )
+        await self.update(
+            {
+                "live_photo": {
+                    "file_id": "lp",
+                    "file_unique_id": "l",
+                    "duration": 2,
+                    "width": 200,
+                    "height": 200,
+                },
+                "photo": [{"file_id": "still", "file_unique_id": "p", "width": 200, "height": 200}],
+            }
+        )
+        await self.flush()
+        videos = self.api.calls("sendVideoNote")
+        self.assertEqual([v["chat_id"] for v in videos], [ADMIN, STUDENT])
+        self.assertEqual(videos[0]["video_note"], "note")
+        self.assertNotIn("caption", videos[0])
+        self.assertEqual(self.api.calls("sendSticker")[0]["sticker"], "st")
+        self.assertNotIn("caption", self.api.calls("sendSticker")[0])
+        self.assertTrue(self.api.calls("sendAnimation")[0]["has_spoiler"])
+        self.assertEqual(self.api.calls("sendAnimation")[0]["caption"], "Тест GIF")
+        self.assertFalse(self.api.calls("sendDocument"))
+        self.assertEqual(self.api.calls("sendLivePhoto")[0]["photo"], "still")
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 4)
+        self.assertEqual(self.one("SELECT content FROM files WHERE uid='n'")[0], b"pdf fixture")
+        self.assertFalse(self.api.calls("sendMessage"))
+        await self.update(":thread:1")
+        self.assertIn("Видеокружок", self.screen()["text"])
+        self.assertIn("Стикер", self.screen()["text"])
+
+    async def test_dialog_native_contact_location_venue_poll_and_copy(self):
+        await self.open_chat()
+        await self.update(":resume:1")
+        await self.flush()
+        self.api.sent.clear()
+        location = {"latitude": 55.6, "longitude": 37.6}
+        await self.update({"location": {**location, "live_period": 600}})
+        await self.update(
+            {
+                "location": location,
+                "venue": {"title": "МИФИ", "address": "Каширское шоссе", "location": location},
+            }
+        )
+        await self.update({"contact": {"phone_number": "+70000000000", "first_name": "Demo", "user_id": 12}})
+        await self.update({"dice": {"emoji": "🎲", "value": 5}})
+        poll = {
+            "id": "p",
+            "type": "regular",
+            "question": "Встреча?",
+            "options": [
+                {"text": t, "persistent_id": str(i), "voter_count": 0} for i, t in enumerate(("Да", "Нет"))
+            ],
+            "is_closed": False,
+            "is_anonymous": False,
+            "total_voter_count": 0,
+            "allows_multiple_answers": False,
+            "allows_revoting": True,
+            "members_only": False,
+        }
+        await self.update({"poll": poll})
+        await self.update({"poll": dict(poll, type="quiz")})
+        await self.flush()
+        self.assertEqual(len(self.api.calls("sendLocation")), 1)
+        self.assertNotIn("live_period", self.api.calls("sendLocation")[0])
+        self.assertNotIn("user_id", self.api.calls("sendContact")[0])
+        self.assertEqual(self.api.calls("sendVenue")[0]["title"], "МИФИ")
+        self.assertEqual(self.api.calls("copyMessage")[0]["from_chat_id"], STUDENT)
+        self.assertNotIn("snapshot", self.api.calls("copyMessage")[0])
+        self.assertTrue(self.api.calls("sendPoll")[0]["is_anonymous"])
+        self.assertIn("Викторина", self.api.calls("sendMessage")[0]["text"])
+
+    async def test_video_note_draft_group_and_too_large_does_not_close_chat(self):
+        note = {"file_id": "file", "file_unique_id": "x", "length": 200, "duration": 3}
+        await self.update({"video_note": note})
+        self.assertIn("Видеокружок", self.screen()["text"])
+        await self.update(self.button("revise"))
+        self.assertNotIn("подпись", str(self.screen()["reply_markup"]))
+        await self.update(":write:1")
+        await self.update(self.button("send:"))
+        await self.flush()
+        self.assertEqual(self.api.calls("sendVideoNote")[0]["chat_id"], TEAM)
+        self.assertNotIn("caption", self.api.calls("sendVideoNote")[0])
+        ref = Outbox(self.db).card(TEAM, 1)
+        await self.update(":talk:1", ADMIN, TEAM, source=ref)
+        await self.update("/chat", ADMIN)
+        await self.update(self.button("begin", ADMIN), ADMIN)
+        await self.update(":resume:1")
+        await self.update({"video_note": dict(note, file_unique_id="huge", file_size=25 * 1024**2)})
+        self.assertIn("больше 20 МБ", self.screen()["text"])
+        await self.update("Всё ещё в чате")
+        self.assertTrue(
+            self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%Всё ещё в чате%'", ADMIN)
+        )
+
+    def scoped(self, chat):
+        for method, params in reversed(self.api.sent):
+            if method in ("setMyCommands", "deleteMyCommands") and params["scope"].get("chat_id") == chat:
+                return [item["command"] for item in params.get("commands", [])]
+        return None
+
+    async def test_commands_by_role_and_default_scope(self):
+        await self.update("/start")
+        await self.update("/start", ADMIN)
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(None), ["ask", "my", "week", "news", "subscriptions", "name"])
+        self.assertEqual(self.scoped(TEAM), ["inbox"])
+        self.assertIsNone(self.scoped(STUDENT))
+        self.assertEqual(self.scoped(ADMIN)[-4:], ["admin", "post", "drafts", "stats"])
+        await self.update("/stats", ADMIN)
+        self.assertIn("Подписчики", self.screen(ADMIN)["text"])
+        for command in ("/stats", "/drafts", "/post", "/admin"):
+            await self.update(command)
+            self.assertIn("главному администратору", self.screen()["text"])
+        self.assertFalse(self.one("SELECT 1 FROM posts"))
+        self.assertFalse(self.api.calls("sendMessage"))
+        # Revoke the editor role between restarts.
+        await CommandMenus(CommandScopes(self.db), TEAM, set()).sync(self.api, now())
+        self.assertEqual(self.scoped(ADMIN), [])
+        self.assertFalse(self.one("SELECT 1 FROM command_scopes"))
+
+    async def test_commands_follow_both_sides_and_clear_after_finish(self):
+        await self.open_chat()
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(STUDENT), ["chat", "end", "menu"])
+        self.assertEqual(self.scoped(ADMIN), ["pause", "end", "menu"])
+        await self.update("/chat")
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(STUDENT), ["pause", "end", "menu"])
+        count = len(self.api.calls("setMyCommands"))
+        await self.update("Реплика")
+        await self.menus.sync(self.api, now())
+        self.assertEqual(len(self.api.calls("setMyCommands")), count)
+        await self.update("/pause", ADMIN)
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(ADMIN), ["chat", "end", "menu"])
+        self.assertEqual(self.scoped(STUDENT), ["pause", "end", "menu"])
+        await self.menus.sync(self.api, now() + 1801)
+        self.assertEqual(self.scoped(STUDENT), ["chat", "end", "menu"])
+        await self.update("/end")
+        await self.update(self.button("finish:"))
+        await self.menus.sync(self.api, now() + 1802)
+        self.assertEqual(self.scoped(STUDENT), [])
+        self.assertIn("admin", self.scoped(ADMIN))
+        self.assertNotIn("end", self.scoped(ADMIN))
+        self.assertEqual(self.one("SELECT count(*) FROM entries")[0], 2)
+
+    async def test_question_commands_preview_preserves_files_and_exits_without_sending(self):
+        await self.update("/ask")
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(STUDENT), ["cancel"])
+        await self.update(DOC)
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(STUDENT), ["preview", "cancel"])
+        await self.update(":refile:1:1")
+        await self.update("/preview")
+        self.assertIn("project.pdf", self.screen()["text"])
+        await self.update("/cancel")
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(STUDENT), [])
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=?", TEAM))
+        self.assertEqual(self.one("SELECT count(*) FROM entries WHERE draft=1")[0], 1)
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 1)
+
+    async def test_editor_commands_and_filtered_drafts(self):
+        await self.update("/post", ADMIN)
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(ADMIN), ["drafts", "cancel"])
+        await self.update("Черновик", ADMIN)
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(ADMIN), ["preview", "drafts", "cancel"])
+        await self.update("/preview", ADMIN)
+        self.assertEqual(self.screen(ADMIN)["text"], "Черновик")
+        await self.update(":post:1", ADMIN)
+        await self.update(":text:1", ADMIN)
+        await self.update("/preview", ADMIN)
+        self.assertEqual(self.screen(ADMIN)["text"], "Черновик")
+        await self.update(":aud:1:2", ADMIN)
+        await self.update(":now:1", ADMIN)
+        await self.update("/preview", ADMIN)
+        await self.update(":publish:1:0", ADMIN)
+        self.assertEqual(Publications(self.db).get(1).status, "draft")
+        self.db.execute("""INSERT INTO posts(author,payload,status) VALUES
+            (33,'{}','draft'),(22,'{}','sent'),(22,'{}','scheduled')""")
+        await self.update("/drafts", ADMIN)
+        links = [
+            b["callback_data"]
+            for row in self.screen(ADMIN)["reply_markup"]["inline_keyboard"]
+            for b in row
+            if b["callback_data"].startswith("post:")
+        ]
+        self.assertEqual(links, ["post:1"])
+        await self.update(":post:1", ADMIN)
+        await self.update("/cancel", ADMIN)
+        await self.menus.sync(self.api, now())
+        self.assertIn("admin", self.scoped(ADMIN))
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+
+    async def test_commands_retry_uses_latest_state_and_does_not_block_chat(self):
+        await self.menus.sync(self.api, now())
+        await self.update("Черновик")
+        instant = now()
+        self.api.failure = TelegramRetryAfter(SendMessage(chat_id=STUDENT, text="test"), "flood control", 12)
+        await self.menus.sync(self.api, instant)
+        self.api.failure = None
+        await self.update("/cancel")
+        await self.flush()
+        self.assertTrue(self.api.calls("sendMessage"))
+        await self.menus.sync(self.api, instant + 5)
+        self.assertIsNone(self.scoped(STUDENT))
+        await self.menus.sync(self.api, instant + 12)
+        self.assertEqual(self.scoped(STUDENT), [])
+        self.assertFalse(self.one("SELECT 1 FROM command_scopes"))
+
+    def append_entries(self, first, last, length=230):
+        with transaction(self.db):
+            self.db.executemany(
+                """INSERT INTO entries(ticket,author,side,payload,created,draft)
+                VALUES (1,?,'team',?,?,0)""",
+                [
+                    (ADMIN, json.dumps({"text": f"№{i} " + "x" * length}), now())
+                    for i in range(first, last + 1)
+                ],
+            )
+
+    async def ticket_with_history(self, count):
+        await self.update("Первый вопрос")
+        await self.update(self.button("send:"))
+        await self.flush()
+        self.append_entries(2, count)
+        self.api.sent.clear()
+
+    async def test_history_thousand_entries_arrows_detail_new_messages_and_old_callback(self):
+        await self.ticket_with_history(1000)
+        await self.update(":thread:1")
+        self.assertIn("100/100", str(self.screen()))
+        self.assertIn("№1000 ", self.screen()["text"])
+        self.assertNotIn("№990 ", self.screen()["text"])
+        await self.update(self.button("page:1:99"))
+        self.assertIn("99/100", str(self.screen()))
+        self.assertIn("№981 ", self.screen()["text"])
+        self.assertLess(len(self.screen()["text"]), 4096)
+        await self.update(self.button("entry:1:982"))
+        self.assertEqual(self.screen()["text"], "№982 " + "x" * 230)
+        self.append_entries(1001, 1001)
+        await self.update(self.button("page:"))
+        self.assertIn("99/101", str(self.screen()))
+        await self.update(self.button("page:1:100"))
+        await self.update(self.button("page:1:1"))
+        self.assertIn("Первый вопрос", self.screen()["text"])
+        self.assertNotIn("page:1:0", str(self.screen()))
+        await self.update(self.button("thread:"))
+        self.assertIn("101/101", str(self.screen()))
+        await self.update(":thread:1:991")
+        self.assertIn("99/101", str(self.screen()))
+        await self.update(":page:1:99999999999999")
+        self.assertIn("недоступно", self.api.calls("answerCallbackQuery")[-1]["text"])
+
+    async def test_history_group_edits_only_its_panel_and_handles_missing(self):
+        await self.ticket_with_history(25)
+        outbox = Outbox(self.db)
+        card = outbox.card(TEAM, 1)
+        await self.update(":thread:1", ADMIN, TEAM, source=card)
+        await self.flush()
+        panel = outbox.history_message(TEAM, 1)
+        self.assertNotEqual(card, panel)
+        self.assertEqual(outbox.ticket_for_reply(TEAM, panel), 1)
+        await self.update(":page:1:1", ADMIN, TEAM, source=panel)
+        await self.update(":page:1:2", ADMIN, TEAM, source=panel)
+        await self.flush()
+        await self.update(":entry:1:13", ADMIN, TEAM, source=panel)
+        await self.flush()
+        edits = self.api.calls("editMessageText")
+        self.assertEqual([e["message_id"] for e in edits], [panel, panel])
+        self.assertIn("№11 ", edits[0]["text"])
+        self.assertIn("page:1:2", str(edits[1]["reply_markup"]))
+        self.assertEqual(len(self.api.calls("sendMessage")), 1)
+        self.assertFalse(self.api.calls("deleteMessage"))
+
+        async def missing(**kwargs):
+            raise TelegramBadRequest(SendMessage(chat_id=TEAM, text="x"), "message to edit not found")
+
+        self.api.edit_message_text = missing
+        await self.update(":page:1:2", ADMIN, TEAM, source=panel)
+        await self.flush()
+        self.assertNotEqual(outbox.history_message(TEAM, 1), panel)
+        self.assertEqual(outbox.card(TEAM, 1), card)
+        self.assertEqual(len(self.api.calls("sendMessage")), 2)
+
+    async def test_history_attachment_back_and_group_failure_is_local(self):
+        await self.update(DOC)
+        await self.update(self.button("send:"))
+        self.append_entries(2, 13)
+        await self.flush()
+        await self.update(":page:1:1")
+        await self.update(self.button("entry:"))
+        self.assertEqual(self.screen()["document"], "file1")
+        await self.update(self.button("page:"))
+        self.assertIn("1/2", str(self.screen()))
+        await self.flush()
+        await self.update(":entry:1:1", ADMIN, TEAM)
+        self.api.failure = TelegramBadRequest(SendMessage(chat_id=TEAM, text="x"), "file unavailable")
+        await self.flush()
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='ready' AND chat=?", STUDENT))
+        self.assertFalse(Outbox(self.db).failed(1, TEAM))
+
+    async def test_history_export_escapes_text_private_data_and_excludes_drafts(self):
+        await self.update("/name")
+        await self.update("<i>Имя</i>")
+        await self.update("<script>alert('hi')</script>\n" + "я" * 3900 + "Конец")
+        await self.update(DOC)
+        await self.update(self.button("send:"))
+        await self.flush()
+        self.append_entries(3, 12)
+        for side in ("student", "team", "held"):
+            self.db.execute(
+                """INSERT INTO entries(ticket,author,side,payload,created)
+                VALUES (1,?,?,?,?)""",
+                (ADMIN, side, json.dumps({"text": "SECRET-" + side}), now()),
+            )
+        await self.update(":thread:1")
+        await self.update(self.button("export:"))
+        await self.update(":export:1")
+        self.append_entries(16, 16)
+        await self.flush()
+        self.assertEqual(len(self.api.documents), 1)
+        chat, name, html = self.api.documents[0]
+        self.assertEqual((chat, name), (STUDENT, "sno-1.html"))
+        self.assertEqual(html.count("<article "), 12)
+        for value in (
+            "&lt;script&gt;",
+            "&lt;i&gt;Имя&lt;/i&gt;",
+            "я" * 3900 + "Конец",
+            "project.pdf",
+            "11 Б",
+            "Моя работа",
+            'href="#msg-12"',
+            "МСК",
+        ):
+            self.assertIn(value, html)
+        for value in ("SECRET-", "<script", "<i>Имя", "file1", "uid1", "pdf fixture", "№16 "):
+            self.assertNotIn(value, html)
+        await self.update(":export:1", ADMIN, TEAM)
+        await self.flush()
+        self.assertEqual(self.api.documents[1][0], TEAM)
+
+    async def test_history_callbacks_enforce_access_and_draft_visibility(self):
+        await self.ticket_with_history(2)
+        await self.update(":write:1")
+        await self.update("Не отправлено")
+        await self.flush()
+        last = self.one("SELECT max(id) FROM queue")[0]
+        for action in (":page:1:1", ":entry:1:2", ":export:1", ":thread:1"):
+            await self.update(action, 33)
+            await self.update(action, ADMIN, -987)
+        await self.update(":entry:1:3", ADMIN, TEAM)
+        await self.update(":part:1:3", ADMIN, TEAM)
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE id>?", last))
+
+    async def test_export_resumable_parts(self):
+        await self.ticket_with_history(3)
+        await self.update(":export:1")
+        with patch("sno.export.history.PART_BYTES", 100):
+            for _ in range(3):
+                await self.flush()
+        self.assertEqual([x[1] for x in self.api.documents], [f"sno-1-{i:03}.html" for i in range(1, 4)])
+        for expected, (_, _, html) in zip(["Первый вопрос", "№2 ", "№3 "], self.api.documents, strict=True):
+            self.assertEqual(html.count("<article "), 1)
+            self.assertIn(expected, html)
+            self.assertTrue(html.strip().endswith("</html>"))
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='ready'"))
+
+    async def test_storage_alert_once_recovery_and_admin_dashboard(self):
+        await self.ticket_with_history(3)
+        actual = measure(self.db)
+        self.assertGreater(actual.database, 0)
+        self.assertGreater(actual.free, 0)
+        low = Storage(2 * GIB, GIB)
+        good = Storage(4 * GIB, GIB)
+        check_storage(self.db, {ADMIN}, good)
+        check_storage(self.db, {ADMIN}, low)
+        initialize(self.db, 999, TEAM)
+        check_storage(self.db, {ADMIN}, low)
+        check_storage(self.db, {ADMIN}, Storage(3 * GIB, GIB))
+        self.assertEqual(setting(self.db, "disk_low"), "1")
+        check_storage(self.db, {ADMIN}, good)
+        check_storage(self.db, {ADMIN}, good)
+        await self.flush()
+        self.assertEqual([c["chat_id"] for c in self.api.calls("sendMessage")], [ADMIN, ADMIN])
+        self.assertEqual(self.one("SELECT count(*) FROM entries")[0], 3)
+        await self.update("/admin", ADMIN)
+        self.assertIn("Свободно", self.screen(ADMIN)["text"])
+
+    async def test_late_confirmation_keeps_pages_and_pending_export_stable(self):
+        await self.ticket_with_history(9)
+        card = Outbox(self.db).card(TEAM, 1)
+        await self.update("Отложенный ответ", ADMIN, TEAM, ref=card)
+        self.append_entries(11, 11)
+        await self.update(":export:1")
+        await self.update(":answer:10", ADMIN, TEAM)
+        await self.flush()
+        self.assertNotIn("Отложенный ответ", self.api.documents[0][2])
+        await self.update(":thread:1")
+        self.assertIn("Отложенный ответ", self.screen()["text"])
+        self.assertIn("2/2", str(self.screen()))
+        await self.update(":page:1:1")
+        self.assertIn("№11 ", self.screen()["text"])
+
+    async def test_existing_history_migration_and_reopening(self):
+        await self.ticket_with_history(15)
+        self.db.executescript("""
+            DROP TRIGGER history_confirm;
+            DROP TRIGGER history_record;
+            DROP TABLE history_positions;
+            DELETE FROM meta WHERE key='history_index';
+        """)
+        initialize(self.db, 999, TEAM)
+        initialize(self.db, 999, TEAM)
+        self.assertEqual(self.one("SELECT count(*) FROM history_positions")[0], 15)
+        await self.update(":thread:1")
+        self.assertIn("№15 ", self.screen()["text"])
+        self.assertIn("2/2", str(self.screen()))
+
+    def versions(self):
+        admins = {ADMIN}
+        self.receiver = VersionedReceiver(self.db, TEAM, admins, "demo", self.directory, ADMIN)
+        self.menus = CommandMenus(CommandScopes(self.db), TEAM, admins, ADMIN)
+        return self.receiver.migration
+
+    async def register_legacy(self):
+        await self.update("/start")
+        await self.update("Фамилия Имя")
+        await self.update(":change_name")
+        await self.update("Иванов Иван Иванович")
+        await self.update(":reg_successful")
+
+    async def test_old_default_registration_restart_and_owner_only(self):
+        self.versions()
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(ADMIN), ["start", "help", "migrate"])
+        self.assertEqual(self.scoped(None), ["start", "help"])
+        await self.register_legacy()
+        await self.update("/toggle_it")
+        await self.update("/migrate")
+        await self.update("/migrate", ADMIN, TEAM)
+        await self.update("/migrate@other", ADMIN)
+        await self.update("/reg_33", ADMIN)
+        await self.update("/migrate", 33)
+        self.assertFalse(setting(self.db, "migration"))
+        await self.flush()
+        self.assertIn("Введите ФИО", self.api.calls("sendMessage")[0]["text"])
+        self.assertIn("Настройка рассылки", str(self.api.calls("sendMessage")))
+        records = json.loads((self.directory / "db_test/usercoll.json").read_text())
+        person = next(row for row in records.values() if row["id"] == STUDENT)
+        self.assertEqual(person["name"], "Иванов Иван Иванович")
+        self.assertTrue(person["maths"])
+        self.assertFalse(person["it"])
+        self.assertNotIn("clubs", person)
+        migration = self.versions()
+        await self.update("/start")
+        await self.update("/migrate@demo", ADMIN)
+        await self.update("/migrate", ADMIN)
+        self.assertEqual(setting(self.db, "migration"), "running")
+        await migration.transfer()
+        await self.menus.sync(self.api, now())
+        self.assertIn("admin", self.scoped(ADMIN))
+        self.assertNotIn("migrate", self.scoped(ADMIN))
+        self.assertIn("admin", self.scoped(33))
+        self.assertTrue(migrated(self.db))
+        self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR)
+        (self.directory / "db_test/usercoll.json").write_text("bad json")
+        self.assertIsNone(self.versions())
+        self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR)
+        await self.update("/start")
+        self.assertIn("Иванов Иван Иванович", self.screen()["text"])
+        self.assertTrue(self.button("mine"))
+        await self.update("/migrate", ADMIN)
+        self.assertTrue(migrated(self.db))
+        self.assertEqual(self.one("SELECT count(*) FROM people")[0], 3)
+
+    async def test_legacy_questions_documents_and_replies_survive_migration(self):
+        await self.ticket_with_history(2)
+        migration = self.versions()
+        await self.register_legacy()
+        await self.update("Старый вопрос")
+        await self.flush()
+        group = [item for item in self.api.calls("sendMessage") if item["chat_id"] == TEAM]
+        self.assertEqual(len(group), 1)
+        self.assertIn("#вопрос №2", group[0]["text"])
+        self.assertIn("https://t.me/demo?start=11_2", str(group[0]))
+        await self.update("/start 11_2", ADMIN)
+        await self.update("Ответ", ADMIN)
+        await self.update(":send_anonymously", ADMIN)
+        await self.update(DOC)
+        await self.flush()
+        self.assertTrue(self.one("SELECT 1 FROM entries WHERE ticket=2 AND side='team'"))
+        self.assertEqual(self.one("SELECT count(*) FROM files")[0], 1)
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        await self.update(":thread:2")
+        self.assertIn("Старый вопрос", self.screen()["text"])
+        self.assertIn("Ответ", self.screen()["text"])
+        await self.update(":thread:3")
+        self.assertIn("project.pdf", self.screen()["text"])
+        self.assertEqual(self.one("SELECT count(*) FROM cases")[0], 3)
+
+    async def test_migration_handles_writes_during_background_import(self):
+        migration = self.versions()
+        await self.register_legacy()
+        await self.update("/migrate", ADMIN)
+        started = threading.Event()
+        resume = threading.Event()
+
+        def paused(snapshot, owner):
+            started.set()
+            resume.wait(5)
+            return prepare(snapshot, owner)
+
+        with patch("sno.legacy.migration.prepare", side_effect=paused) as worker:
+            task = asyncio.create_task(migration.run(asyncio.Event()))
+            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            try:
+                await self.update("/toggle_maths")
+                await self.update("/start", 55)
+                await self.update("Новый пользователь", 55)
+                await self.update(":reg_successful", 55)
+                self.assertFalse(migrated(self.db))
+                self.assertFalse(self.one("SELECT 1 FROM people WHERE id=55"))
+            finally:
+                resume.set()
+            await asyncio.wait_for(task, 5)
+            self.assertEqual(worker.call_count, 2)
+        self.assertEqual(self.one("SELECT alias FROM people WHERE id=55")[0], "Новый пользователь")
+        self.assertFalse(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=7", STUDENT))
+        self.assertTrue(self.one("SELECT 1 FROM subscriptions WHERE person=55 AND topic=7"))
+
+    async def test_migration_rolls_back_retries_and_resumes(self):
+        self.versions()
+        await self.register_legacy()
+        await self.update("/set_history Неделя", ADMIN)
+        await self.update("/migrate", ADMIN)
+        migration = self.versions()
+        self.assertTrue(migration.wake.is_set())
+        self.db.execute("""CREATE TRIGGER stop_import BEFORE INSERT ON posts
+                            BEGIN SELECT raise(ABORT,'simulated disk error'); END""")
+        stop = asyncio.Event()
+        worker = asyncio.create_task(migration.run(stop))
+        for _ in range(200):
+            if setting(self.db, "migration") == "failed":
+                break
+            await asyncio.sleep(0.01)
+        stop.set()
+        migration.wake.set()
+        await asyncio.wait_for(worker, 3)
+        self.assertEqual(setting(self.db, "migration"), "failed")
+        self.assertEqual(self.one("SELECT count(*) FROM people")[0], 0)
+        await self.update("Мероприятия недели")
+        self.assertIn("Неделя", self.one("SELECT payload FROM queue ORDER BY id DESC")[0])
+        self.db.execute("DROP TRIGGER stop_import")
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        await migration.transfer()
+        self.assertTrue(migrated(self.db))
+        self.assertEqual(self.one("SELECT count(*) FROM posts")[0], 1)
+        await self.update("/week")
+        self.assertEqual(self.screen()["text"], "Неделя")
+
+    async def test_legacy_posts_timers_drafts_and_existing_subscriptions(self):
+        await self.update(":toggle:1")
+        migration = self.versions()
+        await self.register_legacy()
+        for step in (
+            "/new_alert",
+            ":alert_creator change_text",
+            "Научная школа",
+            ":alert_creator add_button",
+            "Регистрация",
+            "https://example.org",
+            ":alert_creator main",
+            ":alert_creator preview",
+            ":alert_creator alert_stage1",
+            ":alert_creator toggle?tag=maths",
+            ":alert_creator toggle?tag=it",
+            ":alert_creator alert_final",
+        ):
+            await self.update(step, ADMIN)
+        self.assertEqual(len(migration.source.postcoll), 2)
+        self.assertEqual(
+            self.one("SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%Научная школа%'", STUDENT)[
+                0
+            ],
+            1,
+        )
+        for step in (
+            "/new_salert",
+            ":salert_creators change_text",
+            "По таймеру",
+            ":salert_creators change_time",
+            "30.12.2099 18:00",
+            ":salerts set job name",
+            "Напоминание",
+            ":salert planning add",
+            "/new_alert",
+            ":alert_creator change_text",
+            "Не опубликовано",
+        ):
+            await self.update(step, ADMIN)
+        self.assertEqual(len(migration.source.salerts), 1)
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        self.assertEqual(
+            dict(self.db.execute("SELECT status,count(*) FROM posts GROUP BY status")),
+            {"draft": 1, "scheduled": 1, "sent": 1},
+        )
+        pub = Publications(self.db)
+        self.assertEqual(pub.feed()[0].links[0].label, "Регистрация")
+        self.assertEqual(len(pub.feed()[0].topics), 2)
+        self.assertTrue(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=1", STUDENT))
+        self.assertFalse(
+            self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%По таймеру%'", STUDENT)
+        )
+        with transaction(self.db):
+            publish_due(pub, Outbox(self.db), 4200000000)
+            publish_due(pub, Outbox(self.db), 4200000000)
+        self.assertEqual(
+            self.one("SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%По таймеру%'", STUDENT)[0], 1
+        )
+
+    async def test_json_backup_and_timer_race(self):
+        migration = self.versions()
+        await self.register_legacy()
+        with migration.source.change():
+            migration.source.salerts["job"] = {
+                "time": "01.01.2010 12:00",
+                "text": "Старый таймер",
+                "buttons": [],
+            }
+        await self.update("/migrate", ADMIN)
+        scheduled(migration.source, now())
+        scheduled(migration.source, now())
+        archive = backup(self.directory)
+        dest = self.directory / "other"
+        db = connect(restore(archive, dest))
+        self.addCleanup(db.close)
+        other = VersionedReceiver(db, TEAM, {ADMIN}, "demo", dest, ADMIN)
+        self.assertTrue((dest / "db_test/usercoll.json").exists())
+        self.assertEqual(other.migration.source.users[STUDENT]["name"], "Иванов Иван Иванович")
+        await other.migration.transfer()
+        self.assertTrue(migrated(db))
+        self.assertFalse(db.execute("SELECT 1 FROM posts WHERE status='scheduled'").fetchone())
+        self.assertEqual(
+            db.execute(
+                "SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%Старый таймер%'", (STUDENT,)
+            ).fetchone()[0],
+            1,
+        )
+
+    async def test_real_json_layout_and_explicit_opt_out(self):
+        await self.update(":toggle:9")
+        folder = self.directory / "db_test"
+        folder.mkdir()
+        original = {
+            "serial": {"id": -1, "content": 499},
+            "weekly": {"id": -2, "text": "<b>Недельная афиша</b>"},
+            "JWG3": {
+                "id": STUDENT,
+                "name": "Иван Петров",
+                "it": False,
+                "clubs": True,
+                "profile_extra": "kept",
+            },
+            "LHZ8": {"id": 33, "access_level": 1, "name": "Редактор"},
+        }
+        (folder / "usercoll.json").write_text(json.dumps(original))
+        (folder / "postcoll.json").write_text(
+            json.dumps({"abc": {"tag": "it", "text": "Анонс", "keyboard": [], "photo": None}})
+        )
+        (folder / "salerts.json").write_text("{}")
+        migration = self.versions()
+        await self.update("/start")
+        await self.update("Вопрос из JSON")
+        self.assertEqual(self.one("SELECT id FROM cases")[0], 500)
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        self.assertTrue(migrated(self.db))
+        self.assertTrue(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=2", STUDENT))
+        self.assertFalse(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=9", STUDENT))
+        self.assertIn("kept", self.one("SELECT body FROM legacy_json WHERE name='usercoll'")[0])
+        self.assertEqual(len(Publications(self.db).feed()), 2)
+        await self.update("/start")
+        await self.update("/start")
+        self.assertEqual(
+            self.one("SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%Бот обновился%'", STUDENT)[
+                0
+            ],
+            1,
+        )
+        await self.update("Дополнение")
+        self.assertEqual(self.one("SELECT max(id) FROM cases")[0], 501)
+
+    async def test_legacy_photo_draft_keeps_local_copy(self):
+        migration = self.versions()
+        await self.update("/new_alert", ADMIN)
+        await self.update(":alert_creator change_photo", ADMIN)
+        await self.update(
+            {"photo": [{"file_id": "pic", "file_unique_id": "unique", "width": 10, "height": 10}]}, ADMIN
+        )
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        self.assertEqual(
+            self.one("SELECT content FROM files f JOIN posts p ON p.file=f.id WHERE p.status='draft'")[0],
+            b"pdf fixture",
+        )
+
+    def roles_of(self, person):
+        return self.receiver.directory.member(person).roles
+
+    async def open_picker(self, actor=ADMIN):
+        await self.update("/team", actor)
+        await self.update(self.button("rolepick", actor), actor)
+        markup = self.screen(actor)["reply_markup"]
+        request = markup["keyboard"][0][0]["request_users"]
+        self.assertFalse(request["user_is_bot"])
+        self.assertTrue(request["request_name"])
+        self.assertTrue(request["request_username"])
+        return request["request_id"]
+
+    async def share(self, person, request, actor=ADMIN):
+        await self.update(
+            {
+                "users_shared": {
+                    "request_id": request,
+                    "users": [
+                        {"user_id": person, "first_name": "Анна", "last_name": "Иванова", "username": "anna"}
+                    ],
+                }
+            },
+            actor,
+        )
+
+    async def choose(self, role, actor=ADMIN):
+        prefix = self.button("choose:", actor).rsplit(":", 1)[0]
+        await self.update(f"{prefix}:{int(role)}", actor)
+
+    async def grant(self, person, *roles, actor=ADMIN):
+        await self.share(person, await self.open_picker(actor), actor)
+        for role in roles:
+            await self.choose(role, actor)
+        await self.update(self.button("save:", actor), actor)
+
+    async def revoke(self, person, actor=ADMIN):
+        await self.update(f":member:{person}", actor)
+        await self.update(self.button("revoke:", actor), actor)
+        self.assertTrue(self.roles_of(person))
+        await self.update(self.button("removeaccess:", actor), actor)
+        self.assertEqual(self.roles_of(person), Role.USER)
+
+    def assert_denied(self, contact="@demo_user"):
+        message = self.api.calls("answerCallbackQuery")[-1]
+        self.assertTrue(message.get("show_alert"))
+        self.assertIn("главному администратору", message["text"])
+        self.assertIn(contact, message["text"])
+        self.assertLessEqual(len(message["text"]), 200)
+
+    async def test_roles_picker_cancel_stale_and_new_user_without_private_chat(self):
+        person = 2**51 + 1
+        request = await self.open_picker()
+        await self.flush()
+        self.assertIn("request_users", str(self.api.calls("sendMessage")))
+        await self.share(person, request - 1)
+        self.assertFalse(self.one("SELECT 1 FROM staff WHERE person=?", person))
+        await self.update("Отмена", ADMIN)
+        await self.share(person, request)
+        self.assertFalse(self.one("SELECT 1 FROM staff WHERE person=?", person))
+        await self.share(person, await self.open_picker())
+        self.assertIn("Анна Иванова @anna", self.screen(ADMIN)["text"])
+        await self.choose(Role.MODERATOR)
+        stale = self.button("save:", ADMIN)
+        await self.choose(Role.ANALYST)
+        await self.update(stale, ADMIN)
+        self.assertEqual(self.roles_of(person), Role.USER)
+        await self.update(self.button("save:", ADMIN), ADMIN)
+        self.assertEqual(self.roles_of(person), Role.ANALYST | Role.MODERATOR)
+        self.assertFalse(self.one("SELECT 1 FROM people WHERE id=?", person))
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=?", person))
+        await self.update("/start", person)
+        await self.menus.sync(self.api, now())
+        self.assertIn("stats", self.scoped(person))
+        self.assertNotIn("post", self.scoped(person))
+        await self.update("/admin", person)
+        self.assertIn("inbox", self.screen(person)["text"])
+        self.assertNotIn("newpost", str(self.screen(person)))
+        await self.revoke(person)
+        await self.menus.sync(self.api, now())
+        self.assertEqual(self.scoped(person), [])
+        await self.update(":audit", ADMIN)
+        self.assertIn("Модератор, Аналитик → Пользователь", self.screen(ADMIN)["text"])
+        await self.flush()
+
+    async def test_role_boundaries_and_stale_concurrent_changes(self):
+        await self.grant(33, Role.ADMIN)
+        await self.grant(44, Role.ADMIN)
+        await self.grant(55, Role.EDITOR, actor=33)
+        await self.update(":member:55", 33)
+        await self.choose(Role.MODERATOR, 33)
+        stale = self.button("save:", 33)
+        await self.choose(Role.ADMIN, 33)
+        self.assert_denied()
+        await self.update(":link:1", 33)
+        self.assert_denied()
+        await self.update(":member:55", 44)
+        await self.choose(Role.ANALYST, 44)
+        await self.update(self.button("save:", 44), 44)
+        await self.update(stale, 33)
+        self.assertEqual(self.roles_of(55), Role.EDITOR | Role.ANALYST)
+        await self.update(":member:44", 33)
+        self.assertNotIn("choose:", str(self.screen(33)))
+        await self.update(f":member:{ADMIN}", 33)
+        self.assert_denied()
+        await self.share(ADMIN, await self.open_picker(33), 33)
+        self.assertNotIn("choose:", str(self.screen(33)))
+        self.assertEqual(self.roles_of(ADMIN), Role.OWNER)
+        await self.update(":member:55", ADMIN)
+        await self.choose(Role.OWNER)
+        self.assert_denied()
+        self.assertEqual(self.one("SELECT count(*) FROM role_changes")[0], 4)
+
+    async def test_invite_requires_owner_can_reuse_and_add_to_current_roles(self):
+        await self.grant(33, Role.ADMIN)
+        await self.grant(44, Role.AUTHOR)
+        await self.update(":links", 33)
+        self.assertNotIn("Администратор", str(self.screen(33)))
+        await self.update(":link:4", 33)
+        invitation = self.screen(33)["text"].split("?start=")[1].split()[0]
+        for person in (44, 44, 55):
+            await self.update("/start " + invitation, person)
+        self.assertEqual(self.receiver.directory.pending(), 2)
+        self.assertEqual(
+            self.one("SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%approve:%'", ADMIN)[0], 2
+        )
+        self.assertEqual(self.roles_of(44), Role.AUTHOR)
+        await self.update(":approve:1", 33)
+        self.assert_denied()
+        await self.update(":approve:1", 44)
+        self.assert_denied()
+        await self.update(":requests", ADMIN)
+        await self.update(self.button("request:", ADMIN), ADMIN)
+        self.assertIn("Модератор", self.screen(ADMIN)["text"])
+        self.assertIn("44", self.screen(ADMIN)["text"])
+        await self.update(self.button("approve:", ADMIN), ADMIN)
+        await self.update(":decline:2", ADMIN)
+        await self.update(":approve:2", ADMIN)
+        self.assertEqual(self.roles_of(44), Role.AUTHOR | Role.MODERATOR)
+        self.assertEqual(self.roles_of(55), Role.USER)
+        await self.update("/start " + invitation, 55)
+        await self.update(":approve:2", ADMIN)
+        self.assertEqual(self.roles_of(55), Role.USER)
+        self.assertEqual(self.receiver.directory.pending(), 1)
+        await self.revoke(33)
+        self.assertEqual(self.receiver.directory.pending(), 0)
+        await self.update("/start " + invitation, 55)
+        self.assertEqual(self.receiver.directory.pending(), 0)
+        await self.flush()
+
+    async def test_denial_alert_contact_and_no_effects_on_rejected_updates(self):
+        await self.update(":stats")
+        self.assert_denied(f"tg://user?id={ADMIN}")
+        await self.update("/start", ADMIN)
+        for action in (":team", ":newpost", ":approve:1", ":addtopic", ":stats", ":topics:123", ":begin:1"):
+            await self.update(action)
+            self.assert_denied()
+        for action in (":take:1", ":talk:1", ":thread:1", ":answer:1", ":close:1", ":export:1"):
+            await self.update(action, STUDENT, TEAM)
+            self.assert_denied()
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat<>?", ADMIN))
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo", contact="@owner_contact")
+        await self.update(":team")
+        self.assert_denied("@owner_contact")
+        await self.update("/team")
+        self.assertIn("https://t.me/owner_contact", str(self.screen()))
+        self.assertFalse(self.one("SELECT 1 FROM role_changes"))
+
+    async def test_revoke_moderator_during_live_dialog(self):
+        await self.grant(33, Role.MODERATOR)
+        await self.update("Вопрос")
+        await self.update(self.button("send:"))
+        await self.flush()
+        ref = Outbox(self.db).card(TEAM, 1)
+        await self.update(":talk:1", 33, TEAM, source=ref)
+        await self.update("/start talk_1", 33)
+        await self.update(":begin:1", 33)
+        await self.update(":resume:1")
+        await self.update("Приватная реплика")
+        self.assertTrue(self.one("SELECT 1 FROM dialogs"))
+        await self.revoke(33)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertEqual(tuple(self.one("SELECT status,assigned FROM cases")), ("open", None))
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=33 AND ticket=1 AND status='ready'"))
+        self.assertTrue(self.one("SELECT 1 FROM entries WHERE payload LIKE '%Приватная%' AND draft=0"))
+        await self.update(":begin:1", 33)
+        self.assert_denied()
+        await self.update(":talk:1", 33, TEAM, source=ref)
+        self.assert_denied()
+        await self.update(":talk:1", ADMIN, TEAM, source=ref)
+        await self.update(":begin:1", ADMIN)
+        self.assertEqual(self.one("SELECT responder FROM dialogs")[0], ADMIN)
+        await self.flush()
+
+    async def test_editor_revoked_during_input_and_before_schedule(self):
+        await self.grant(33, Role.EDITOR)
+        await self.update("/post", 33)
+        await self.update("Пост", 33)
+        await self.update(":aud:1:1", 33)
+        await self.update(":when:1", 33)
+        await self.update("31.12.2099 18:00", 33)
+        await self.update(self.button("publish:", 33), 33)
+        self.assertEqual(Publications(self.db).get(1).status, "scheduled")
+        await self.update("/post", 33)
+        await self.revoke(33)
+        await self.update("Текст отозванного редактора", 33)
+        self.assertIn("главному администратору", self.screen(33)["text"])
+        self.assertEqual(Publications(self.db).get(1).status, "draft")
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+        self.assertEqual(self.one("SELECT count(*) FROM posts")[0], 1)
+        await self.update(":now:1", 33)
+        self.assert_denied()
+
+    async def test_author_review_lock_return_accept_and_publish(self):
+        await self.grant(33, Role.AUTHOR)
+        await self.grant(44, Role.EDITOR)
+        await self.update("/post", 33)
+        await self.update("Авторский пост", 33)
+        await self.update(":aud:1:1", 33)
+        await self.update(":post:1", 33)
+        self.assertNotIn("Опубликовать", str(self.screen(33)))
+        for action in (":now:1", ":when:1", ":publish:1:0", ":reviews", ":stats", ":addtopic"):
+            await self.update(action, 33)
+            self.assert_denied()
+        await self.update(":view:1", 44)
+        self.assert_denied()
+        for decision in ("returnpost", "accept"):
+            await self.update(self.button("submitpost:", 33), 33)
+            await self.update(self.button("handoff:", 33), 33)
+            await self.update(":aud:1:1", 33)
+            self.assertEqual(len(Publications(self.db).get(1).topics), 1)
+            await self.update(":reviews", 44)
+            await self.update(self.button("review:", 44), 44)
+            self.assertIn("Авторский пост", self.screen(44)["text"])
+            await self.update(self.button(decision + ":", 44), 44)
+            self.assertFalse(self.one("SELECT 1 FROM post_reviews"))
+            if decision == "returnpost":
+                await self.update(":post:1", 33)
+        self.assertEqual(Publications(self.db).get(1).author, 44)
+        self.assertEqual(Publications(self.db).get(1).status, "draft")
+        await self.update(":text:1", 33)
+        self.assert_denied()
+        await self.update(":now:1", 44)
+        await self.update(self.button("publish:", 44), 44)
+        self.assertEqual(Publications(self.db).get(1).status, "sent")
+
+    async def test_migrated_roles_and_revocations_survive_backup(self):
+        migration = self.versions()
+        await self.update("/reg_33", ADMIN)
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        await self.update(":team", 33)
+        self.assert_denied()
+        self.assertEqual(self.roles_of(33), Role.EDITOR)
+        await self.revoke(33)
+        await self.grant(44, Role.MODERATOR)
+        await self.update(":link:2", ADMIN)
+        invitation = self.screen(ADMIN)["text"].split("?start=")[1].split()[0]
+        await self.update("/start " + invitation, 55)
+        dest = self.directory / "another"
+        restored = connect(restore(backup(self.directory), dest))
+        self.addCleanup(restored.close)
+        initialize(restored, 999, TEAM)
+        receiver = VersionedReceiver(restored, TEAM, {ADMIN}, "demo", dest, ADMIN)
+        self.assertIsNone(receiver.migration)
+        self.assertEqual(receiver.directory.member(33).roles, Role.USER)
+        self.assertEqual(receiver.directory.member(44).roles, Role.MODERATOR)
+        self.assertEqual(receiver.directory.pending(), 1)
+        self.assertEqual(len(receiver.directory.changes(0)), 2)
+
+    async def test_old_review_buttons_cannot_claim_resubmitted_post(self):
+        await self.grant(33, Role.AUTHOR)
+        await self.update("/post", 33)
+        await self.update("Версия 1", 33)
+        await self.update(":aud:1:1", 33)
+        await self.update(":submitpost:1", 33)
+        await self.update(self.button("handoff:", 33), 33)
+        withdraw = self.button("withdraw:", 33)
+        await self.update(":reviews", ADMIN)
+        await self.update(self.button("review:", ADMIN), ADMIN)
+        stale = self.button("accept:", ADMIN)
+        await self.update(withdraw, 33)
+        await self.update(":text:1", 33)
+        await self.update("Исправлено", 33)
+        await self.update(":submitpost:1", 33)
+        await self.update(self.button("handoff:", 33), 33)
+        await self.update(stale, ADMIN)
+        await self.update(withdraw, 33)
+        self.assertEqual(Publications(self.db).get(1).author, 33)
+        await self.update(":reviews", ADMIN)
+        await self.update(self.button("review:", ADMIN), ADMIN)
+        self.assertEqual(self.screen(ADMIN)["text"], "Исправлено")
+        self.assertNotEqual(stale, self.button("accept:", ADMIN))
+
+    async def test_admin_invite_and_notification_do_not_interrupt_owner_input(self):
+        await self.update(":link:1", ADMIN)
+        invitation = self.screen(ADMIN)["text"].split("?start=")[1].split()[0]
+        await self.update("/post", ADMIN)
+        await self.update("/start " + invitation, 33)
+        await self.flush()
+        notification = self.one(
+            "SELECT message FROM queue WHERE chat=? AND payload LIKE '%approve:%' AND status='done'", ADMIN
+        )
+        self.assertEqual(self.roles_of(33), Role.USER)
+        await self.update(":approve:1", ADMIN, source=notification[0])
+        self.assertEqual(self.roles_of(33), Role.ADMIN)
+        await self.update("Мой новый пост", ADMIN)
+        self.assertEqual(Publications(self.db).get(1).payload["text"], "Мой новый пост")
+        await self.update("/start", 33)
+        await self.menus.sync(self.api, now())
+        self.assertIn("team", self.scoped(33))
+        await self.update(":link:32", ADMIN)
+        self.assert_denied()
+        await self.update(":member:33", ADMIN)
+        await self.choose(Role.ANALYST)
+        await self.update(self.button("save:", ADMIN), ADMIN)
+        self.assertEqual(self.roles_of(33), Role.ADMIN | Role.ANALYST)
+
+    async def test_external_callbacks_and_group_replies_require_current_rights(self):
+        await self.update("/start", ADMIN)
+        await self.update("Сообщение для команды")
+        await self.update(self.button("send:"))
+        await self.flush()
+        ref = Outbox(self.db).card(TEAM, 1)
+        await self.update(":talk:1", 33, -987, source=ref)
+        self.assert_denied()
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=-987"))
+        await self.update("Забытый ответ", 33, TEAM, ref=ref)
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE side='team'"))
+        await self.grant(33, Role.MODERATOR)
+        await self.update("Ответ", 33, TEAM, ref=ref)
+        entry = self.one("SELECT id FROM entries WHERE side='team'")[0]
+        await self.revoke(33)
+        await self.update(f":answer:{entry}", 33, TEAM)
+        self.assert_denied()
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE side='team'"))
+        await self.update(":inbox", 33, TEAM)
+        self.assert_denied()
+
+    async def test_configured_admin_revocation_and_role_pagination(self):
+        self.receiver = Receiver(self.db, TEAM, {ADMIN, 33}, "demo", owner=ADMIN)
+        await self.revoke(33)
+        self.receiver = Receiver(self.db, TEAM, {ADMIN, 33}, "demo", owner=ADMIN)
+        self.assertEqual(self.roles_of(33), Role.USER)
+        self.receiver.directory.import_roles(set(range(101, 111)), Role.ANALYST)
+        await self.update("/team", ADMIN)
+        await self.update(self.button("team:1", ADMIN), ADMIN)
+        self.assertTrue(self.button("team:0", ADMIN))
+        await self.update("/admin", 101)
+        self.assertNotIn("newpost", str(self.screen(101)))
+        self.assertNotIn("team", str(self.screen(101)))
+        await self.update(":stats", 101)
+        self.assertIn("Подписчики по темам", self.screen(101)["text"])
+        await self.update(":newpost", 101)
+        self.assert_denied()
+
+    async def test_old_group_member_cannot_resume_after_upgrade(self):
+        await self.grant(33, Role.MODERATOR)
+        await self.update("До перехода на роли")
+        await self.update(self.button("send:"))
+        await self.flush()
+        ref = Outbox(self.db).card(TEAM, 1)
+        await self.update(":talk:1", 33, TEAM, source=ref)
+        await self.update(":begin:1", 33)
+        await self.update(":resume:1")
+        self.assertTrue(self.one("SELECT 1 FROM dialogs"))
+        # Simulate the last version with a live chat and no staff directory.
+        self.db.execute("DROP TABLE staff")
+        initialize(self.db, 999, TEAM)
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo")
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "open")
+        self.assertFalse(self.one("SELECT 1 FROM people WHERE state LIKE 'live:%'"))
+        await self.update("Новый вопрос")
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=33 AND payload LIKE '%Новый вопрос%'"))

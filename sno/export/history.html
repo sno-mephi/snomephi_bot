@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Обращение № $number — СНО НИЯУ МИФИ (Офлайн HTML)</title>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <style>
+    body { overflow-wrap: anywhere; }
+    .message p { white-space: pre-wrap; }
+    :root {
+      --bg-page: #000000;
+      --bg-header: #f3f3f3;
+      --bg-card: #ffffff;
+      --bg-bot: #efefef;
+      --bg-caret: #e8e8e8;
+      --ink-primary: #080808;
+      --ink-strong: #000000;
+      --ink-muted: #888888;
+      --ink-meta: #777777;
+      --ink-badge: #666666;
+      --ink-count: #999999;
+      --ink-subtle: #bbbbbb;
+      --rule: #eeeeee;
+      --border-bubble: #dddddd;
+      --teal: #24878a;
+      --terracotta: #d87a54;
+      --red: #e5484d;
+      --emerald: #2eb672;
+      --shadow-card: 0 15px 40px rgba(0, 0, 0, 0.2);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg-page);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg-page);
+      color: var(--ink-primary);
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    /* Main 714px centered sheet column */
+    .page-column {
+      width: 100%;
+      max-width: 714px;
+      margin: 0 auto;
+      padding-bottom: 31px;
+    }
+
+    /* Header band */
+    .header-band {
+      background-color: var(--bg-header);
+      padding: 17px 15px 18px;
+    }
+
+    .export-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      line-height: 16px;
+      font-weight: 400;
+      color: var(--ink-badge);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .export-badge svg {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+    }
+
+    .doc-title {
+      margin: 14px 0 0;
+      font-size: 20px;
+      line-height: 25px;
+      font-weight: 700;
+      letter-spacing: -0.7px;
+      color: var(--ink-primary);
+    }
+
+    .ticket-topic {
+      margin: 6px 0 0;
+      font-size: 14px;
+      line-height: 20px;
+      font-weight: 600;
+      color: var(--ink-strong);
+    }
+
+    .ticket-meta-row {
+      margin-top: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-muted);
+    }
+
+    .ticket-number {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--teal);
+      background: #ffffff;
+      border: 1px solid var(--border-bubble);
+      border-radius: 4px;
+      padding: 2px 6px;
+      white-space: nowrap;
+    }
+
+    .byline {
+      margin-top: 14px;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-muted);
+    }
+
+    .byline svg {
+      width: 14px;
+      height: 14px;
+      color: var(--ink-strong);
+      flex-shrink: 0;
+    }
+
+    /* Intro & Index sit on dark ground on desktop -> light surface wrapper for readability */
+    .doc-lead {
+      background-color: var(--bg-card);
+      margin: 0;
+      padding: 24px 15px 24px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .intro-text {
+      margin: 0;
+      font-size: 14px;
+      line-height: 20px;
+      color: var(--ink-muted);
+      max-width: 620px;
+    }
+
+    /* Message index */
+    .index-section {
+      margin-top: 24px;
+      max-width: 462px;
+      border-top: 1px solid var(--rule);
+      padding-top: 18px;
+    }
+
+    .index-heading {
+      margin: 0 0 14px;
+      font-size: 14px;
+      line-height: 18px;
+      font-weight: 700;
+      color: var(--ink-strong);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .index-heading span {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--ink-count);
+    }
+
+    .index-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .index-row a {
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr) auto;
+      column-gap: 6px;
+      align-items: start;
+      min-height: 29px;
+      padding: 2px 4px;
+      border-radius: 4px;
+      transition: background-color 150ms ease;
+    }
+
+    .index-row a:hover {
+      background-color: #f7f7f7;
+    }
+
+    .index-num {
+      font-size: 12px;
+      line-height: 16px;
+      font-weight: 700;
+      color: var(--ink-strong);
+      transition: color 150ms ease;
+    }
+
+    .index-row a:hover .index-num {
+      color: var(--teal);
+    }
+
+    .index-body {
+      min-width: 0;
+    }
+
+    .index-sender {
+      display: block;
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-meta);
+    }
+
+    .index-excerpt {
+      display: block;
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: color 150ms ease;
+    }
+
+    .index-row a:hover .index-excerpt {
+      color: var(--ink-primary);
+    }
+
+    .index-time {
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-strong);
+      white-space: nowrap;
+      padding-left: 8px;
+    }
+
+    /* Chat card */
+    .chat-card {
+      margin: 26px 15px 0;
+      background-color: var(--bg-card);
+      border-radius: 12px;
+      box-shadow: var(--shadow-card);
+      padding: 16px 15px 20px;
+    }
+
+    /* Date separator inside chat */
+    .date-divider {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 18px 0 16px;
+      font-size: 12px;
+      line-height: 16px;
+      font-weight: 600;
+      color: var(--ink-meta);
+    }
+
+    .date-divider:first-child {
+      margin-top: 2px;
+    }
+
+    .date-divider::before,
+    .date-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background-color: var(--rule);
+    }
+
+    /* Individual message row */
+    .message {
+      display: grid;
+      grid-template-columns: 122px minmax(0, 1fr);
+      column-gap: 10px;
+      align-items: start;
+      padding: 6px;
+      margin: 0 -6px 12px;
+      border-radius: 10px;
+      scroll-margin-top: 16px;
+      transition: outline-color 200ms ease, background-color 200ms ease;
+    }
+
+    .message:last-child {
+      margin-bottom: 0;
+    }
+
+    .message:target {
+      outline: 2px solid var(--teal);
+      background-color: rgba(36, 135, 138, 0.04);
+    }
+
+    /* Author column */
+    .author-col {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      padding-top: 2px;
+    }
+
+    .avatar {
+      width: 29px;
+      height: 29px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .avatar--student {
+      background-color: var(--terracotta);
+    }
+
+    .avatar--sno {
+      background-color: var(--teal);
+    }
+
+    .avatar svg {
+      width: 17px;
+      height: 17px;
+      color: #ffffff;
+    }
+
+    .author-name {
+      margin-top: 5px;
+      font-size: 13px;
+      line-height: 17px;
+      font-weight: 700;
+      color: var(--ink-strong);
+      word-break: break-word;
+    }
+
+    .author-meta {
+      margin-top: 3px;
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-strong);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .msg-id-tag {
+      font-size: 11px;
+      color: var(--ink-meta);
+      font-weight: 400;
+    }
+
+    /* Message bubbles */
+    .bubble-user {
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-bubble);
+      border-radius: 10px;
+      padding: 13px 14px;
+      max-width: 454px;
+      font-size: 14px;
+      line-height: 20px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+
+    .bubble-user p {
+      margin: 0;
+    }
+
+    .bubble-user p + p {
+      margin-top: 10px;
+    }
+
+    .bubble-sno {
+      background-color: var(--bg-bot);
+      border-radius: 8px;
+      padding: 14px 15px;
+      max-width: 496px;
+      font-size: 14px;
+      line-height: 21px;
+      font-weight: 400;
+      color: var(--ink-primary);
+    }
+
+    .bubble-sno p {
+      margin: 0;
+    }
+
+    .bubble-sno p + p {
+      margin-top: 10px;
+    }
+
+    .sno-heading {
+      margin: 12px 0 6px;
+      font-size: 14px;
+      line-height: 18px;
+      font-weight: 700;
+      color: var(--ink-strong);
+    }
+
+    .sno-heading:first-child {
+      margin-top: 0;
+    }
+
+    .sno-list {
+      margin: 6px 0 0;
+      padding-left: 18px;
+    }
+
+    .sno-list li {
+      margin-bottom: 5px;
+    }
+
+    .sno-list li:last-child {
+      margin-bottom: 0;
+    }
+
+    .section-label {
+      margin: 12px 0 8px;
+      font-size: 11px;
+      line-height: 15px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--ink-meta);
+    }
+
+    /* Quote / reply reference */
+    .reply-quote {
+      border-left: 3px solid var(--teal);
+      background-color: rgba(255, 255, 255, 0.72);
+      border-radius: 0 6px 6px 0;
+      padding: 7px 10px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      line-height: 16px;
+    }
+
+    .reply-quote-author {
+      font-weight: 700;
+      color: var(--teal);
+      display: block;
+      margin-bottom: 2px;
+    }
+
+    .reply-quote-text {
+      color: var(--ink-meta);
+      display: block;
+    }
+
+    /* Summary / status box inside bot reply */
+    .summary-box {
+      margin-top: 10px;
+      background-color: #ffffff;
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 18px;
+    }
+
+    .summary-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .summary-title {
+      font-weight: 700;
+      color: var(--ink-strong);
+    }
+
+    .caret-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 4px;
+      background-color: var(--bg-caret);
+      color: var(--ink-strong);
+      font-size: 14px;
+      line-height: 1;
+      transition: background-color 150ms ease;
+    }
+
+    .caret-link:hover {
+      background-color: var(--border-bubble);
+    }
+
+    .status-pill {
+      display: inline-block;
+      font-size: 11px;
+      line-height: 14px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .status-pill--ok {
+      background-color: rgba(46, 182, 114, 0.14);
+      color: #1c7c4b;
+    }
+
+    .status-pill--info {
+      background-color: rgba(36, 135, 138, 0.12);
+      color: var(--teal);
+    }
+
+    /* Attachments / Media cards */
+    .attachments {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .media-card {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-bubble);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    .file-badge {
+      width: 40px;
+      height: 46px;
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: #ffffff;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+
+    .file-badge--docx {
+      background-color: var(--emerald);
+    }
+
+    .file-badge--pdf {
+      background-color: var(--red);
+    }
+
+    .file-badge--pptx {
+      background-color: var(--terracotta);
+    }
+
+    .file-badge--img {
+      background-color: var(--teal);
+    }
+
+    .file-badge svg {
+      width: 16px;
+      height: 16px;
+      margin-bottom: 2px;
+    }
+
+    .media-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .media-name {
+      font-size: 13px;
+      line-height: 18px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      word-break: break-word;
+    }
+
+    .media-meta {
+      margin-top: 2px;
+      font-size: 11px;
+      line-height: 14px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+
+    .code-inline {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background-color: rgba(0, 0, 0, 0.05);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    /* Footer */
+    .doc-footer {
+      margin-top: 26px;
+      padding: 0 15px;
+      text-align: center;
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-muted);
+    }
+
+    .back-top {
+      display: inline-block;
+      margin-top: 8px;
+      color: #cccccc;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 4px;
+      border: 1px solid #333333;
+    }
+
+    .back-top:hover {
+      color: #ffffff;
+      border-color: #666666;
+    }
+
+    /* Responsive: tablets & narrow screens */
+    @media (max-width: 700px) {
+      html, body {
+        background-color: #e8e8e8;
+      }
+
+      .page-column {
+        max-width: 100%;
+        padding-bottom: 24px;
+      }
+
+      .doc-title {
+        font-size: 18px;
+        line-height: 23px;
+      }
+
+      .index-section {
+        max-width: 100%;
+      }
+
+      .index-time {
+        display: none;
+      }
+
+      .index-row a {
+        grid-template-columns: 28px minmax(0, 1fr);
+      }
+
+      .chat-card {
+        margin: 16px 8px 0;
+        padding: 14px 12px 16px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+      }
+
+      .message {
+        grid-template-columns: 86px minmax(0, 1fr);
+        column-gap: 8px;
+      }
+
+      .avatar {
+        width: 24px;
+        height: 24px;
+      }
+
+      .avatar svg {
+        width: 14px;
+        height: 14px;
+      }
+
+      .author-name,
+      .author-meta {
+        font-size: 11px;
+        line-height: 15px;
+      }
+
+      .bubble-user,
+      .bubble-sno {
+        font-size: 13px;
+        line-height: 19px;
+        padding: 11px 12px;
+      }
+
+      .doc-footer {
+        color: var(--ink-badge);
+      }
+
+      .back-top {
+        color: var(--ink-primary);
+        border-color: #cccccc;
+        background: #ffffff;
+      }
+    }
+
+    /* Responsive: phones <= 440px */
+    @media (max-width: 440px) {
+      .ticket-meta-row {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 6px;
+      }
+
+      .message {
+        grid-template-columns: 1fr;
+        row-gap: 6px;
+      }
+
+      .author-col {
+        flex-direction: row;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .author-name {
+        margin-top: 0;
+      }
+
+      .author-meta {
+        margin-top: 0;
+        margin-left: auto;
+      }
+
+      .bubble-user,
+      .bubble-sno {
+        max-width: 100%;
+      }
+    }
+
+    /* Print optimization: clean A4 sheet, zero dark backgrounds, no split messages */
+    @media print {
+      @page {
+        margin: 14mm;
+      }
+
+      html, body {
+        background: #ffffff !important;
+        color: #000000 !important;
+        font-size: 11pt;
+      }
+
+      .page-column {
+        max-width: 100%;
+        padding: 0;
+      }
+
+      .header-band {
+        background: #f5f5f5 !important;
+        border: 1px solid #dddddd;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      .doc-lead {
+        padding: 14px 0 16px;
+        border-bottom: 1px solid #cccccc;
+      }
+
+      .index-section {
+        max-width: 100%;
+        page-break-after: avoid;
+      }
+
+      .chat-card {
+        margin: 12px 0 0;
+        padding: 0;
+        box-shadow: none !important;
+        border-radius: 0;
+      }
+
+      .message {
+        break-inside: avoid;
+        page-break-inside: avoid;
+        margin: 0 0 10px;
+        padding: 4px 0;
+      }
+
+      .date-divider {
+        break-after: avoid;
+        page-break-after: avoid;
+      }
+
+      .bubble-user {
+        border: 1px solid #bbbbbb;
+      }
+
+      .bubble-sno {
+        background: #f4f4f4 !important;
+        border: 1px solid #dddddd;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      .avatar,
+      .file-badge,
+      .status-pill {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      .back-top,
+      .caret-link {
+        display: none !important;
+      }
+
+      .doc-footer {
+        margin-top: 16px;
+        border-top: 1px solid #dddddd;
+        padding-top: 10px;
+        color: #555555;
+      }
+    }
+  </style>
+</head>
+<body id="top">
+  <div class="page-column">
+
+    <!-- Header Band -->
+    <header class="header-band">
+      <div class="export-badge">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+          <line x1="12" y1="18" x2="12" y2="12"/>
+          <polyline points="9 15 12 18 15 15"/>
+        </svg>
+        <span>OFFLINE HTML EXPORT · TELEGRAM-БОТ СНО НИЯУ МИФИ</span>
+      </div>
+
+      <h1 class="doc-title">История обращения в бота СНО НИЯУ МИФИ</h1>
+      <p class="ticket-topic">Тема · $topic</p>
+
+      <div class="ticket-meta-row">
+        <span>$period</span>
+        <span class="ticket-number">Обращение № $number</span>
+      </div>
+
+      <div class="byline">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+        </svg>
+        <span>Студент · $student · Команда СНО НИЯУ МИФИ</span>
+      </div>
+    </header>
+
+    <!-- Intro & Chronological Index -->
+    <section class="doc-lead" aria-label="Оглавление переписки">
+      <p class="intro-text">
+        Переписка и описания вложений$part. Сами файлы доступны в боте. Нажмите на строку оглавления, чтобы перейти к сообщению.
+      </p>
+
+      <nav class="index-section" aria-label="Список сообщений">
+        <h2 class="index-heading">
+          Сообщения ($count)
+          <span>Время: МСК (UTC+3)</span>
+        </h2>
+        <ol class="index-list">
+$index
+        </ol>
+      </nav>
+    </section>
+
+    <!-- Main Chat Card -->
+    <main class="chat-card" aria-label="Полная история переписки">
+$articles
+    </main>
+
+    <!-- Footer -->
+    <footer class="doc-footer">
+      <div>Экспорт из Telegram-бота СНО НИЯУ МИФИ · Обращение № $number · Сообщений $count · Вложений $files</div>
+      <div>Статический офлайн HTML-документ · Без сетевых запросов · Сформировано $generated МСК</div>
+      <a class="back-top" href="#top">↑ К началу переписки</a>
+    </footer>
+
+  </div>
+</body>
+</html>
+<!-- template index -->
+          <li class="index-row">
+            <a href="#msg-$n">
+              <span class="index-num">$n</span>
+              <span class="index-body">
+                <span class="index-sender">$author</span>
+                <span class="index-excerpt">$excerpt</span>
+              </span>
+              <span class="index-time">$time</span>
+            </a>
+          </li>
+
+<!-- template article -->
+      <article class="message" id="msg-$n">
+        <div class="author-col">
+          $avatar
+          <div class="author-name">$author</div>
+          <div class="author-meta">
+            <span>$time МСК</span>
+            <span class="msg-id-tag">#$n</span>
+          </div>
+        </div>
+        <div class="bubble-$side">
+          $body
+        </div>
+      </article>
+
+<!-- template student -->
+          <div class="avatar avatar--student" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+              <circle cx="12" cy="7" r="4"/>
+            </svg>
+          </div>
+
+<!-- template team -->
+          <div class="avatar avatar--sno" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <line x1="8" y1="12" x2="16" y2="12"/>
+              <line x1="12" y1="8" x2="12" y2="16"/>
+            </svg>
+          </div>
+
+<!-- template attachment -->
+          <div class="attachments">
+            <div class="media-card">
+              <div class="file-badge file-badge--$badge" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                </svg>
+                <span>$kind</span>
+              </div>
+              <div class="media-info">
+                <div class="media-name">$name</div>
+                <div class="media-meta">$meta</div>
+              </div>
+            </div>
+          </div>

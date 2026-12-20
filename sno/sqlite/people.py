@@ -1,0 +1,66 @@
+from sqlite3 import Connection
+
+from sno.domain import Unavailable
+from sno.sqlite.database import setting
+
+
+class People:
+    def __init__(self, db: Connection):
+        self.db = db
+
+    def registered(self, user: int):
+        return bool(self.db.execute("SELECT 1 FROM people WHERE id=? AND blocked=0", (user,)).fetchone())
+
+    def start(self, user, now):
+        self.db.execute(
+            """INSERT INTO people(id,created,alias) VALUES (?,?,NULL)
+                         ON CONFLICT(id) DO UPDATE SET blocked=0""",
+            (user, now),
+        )
+        return self.db.execute("SELECT state FROM people WHERE id=?", (user,)).fetchone()[0]
+
+    def save_state(self, user, state):
+        self.db.execute("UPDATE people SET state=? WHERE id=?", (state, user))
+
+    def alias(self, user):
+        return self.db.execute("SELECT alias FROM people WHERE id=?", (user,)).fetchone()[0]
+
+    def sign_as(self, user, alias):
+        self.db.execute("UPDATE people SET alias=? WHERE id=?", (alias, user))
+
+    def topics(self, user):
+        return self.db.execute(
+            """SELECT t.id,t.title,s.person FROM topics t
+            LEFT JOIN subscriptions s ON s.topic=t.id AND s.person=? ORDER BY t.id""",
+            (user,),
+        ).fetchall()
+
+    def add_topic(self, title):
+        self.db.execute("INSERT OR IGNORE INTO topics(title) VALUES (?)", (title,))
+
+    def mute(self, user):
+        self.db.execute("DELETE FROM subscriptions WHERE person=?", (user,))
+
+    def toggle(self, user, topic):
+        if not self.db.execute("SELECT 1 FROM topics WHERE id=?", (topic,)).fetchone():
+            raise Unavailable
+        deleted = self.db.execute("DELETE FROM subscriptions WHERE person=? AND topic=?", (user, topic))
+        if not deleted.rowcount:
+            self.db.execute("INSERT INTO subscriptions VALUES (?,?)", (user, topic))
+
+    def audience(self):
+        return self.db.execute("""SELECT t.title,count(p.id) FROM topics t
+            LEFT JOIN subscriptions s ON t.id=s.topic LEFT JOIN people p ON s.person=p.id AND p.blocked=0
+            GROUP BY t.id ORDER BY t.id""").fetchall()
+
+    def dashboard(self):
+        totals = self.db.execute("""SELECT
+            (SELECT count(*) FROM people),
+            (SELECT count(*) FROM cases WHERE status IN ('open','working')),
+            (SELECT count(*) FROM queue WHERE status='failed' AND post IS NULL)""").fetchone()
+        return (*totals, setting(self.db, "backup"))
+
+    def in_dialog(self, user, ticket, now):
+        row = self.db.execute("SELECT state FROM people WHERE id=?", (user,)).fetchone()
+        prefix = f"live:{ticket}:"
+        return bool(row and row[0].startswith(prefix) and int(row[0][len(prefix) :]) > now)
