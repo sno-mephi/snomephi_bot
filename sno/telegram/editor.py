@@ -1,4 +1,5 @@
 import datetime as dt
+import os
 
 from sno.application.access import Role
 from sno.application.publishing import Editorial
@@ -49,6 +50,10 @@ def admin_menu(ctx: Context):
 
 def dashboard(ctx: Context):
     count, open_count, failed, backup = ctx.people.dashboard()
+    snapshot = int(backup or 0)
+    last_backup = stamp(snapshot) + " МСК" if snapshot > 0 else "готовится"
+    revision = os.getenv("SNO_VERSION", "")[:8]
+    version = f"\nВерсия · {revision}" if revision else ""
     try:
         storage = measure(ctx.people.db)
         space = ("⚠️ " if storage.low(False) else "") + storage.description
@@ -57,7 +62,7 @@ def dashboard(ctx: Context):
     return (
         f"\n\nПользователей — {count}\nЖдут ответа — {open_count}\n"
         f"Ошибок доставки вне рассылок — {failed}\n"
-        f"Последний снимок — {stamp(int(backup)) + ' МСК' if backup else 'готовится'}\n{space}"
+        f"Последний снимок — {last_backup}\n{space}{version}"
     )
 
 

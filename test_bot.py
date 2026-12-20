@@ -1057,6 +1057,18 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(html.strip().endswith("</html>"))
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='ready'"))
 
+    async def test_deployed_owner_sees_team_revision_and_pending_backup(self):
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('backup','0')")
+        with patch.dict("os.environ", SNO_VERSION="0123456789abcdef"):
+            await self.update("/admin", ADMIN)
+            panel = self.screen(ADMIN)["text"]
+            self.assertIn("Последний снимок — готовится", panel)
+            self.assertNotIn("1970", panel)
+            self.assertIn("Версия · 01234567", panel)
+            self.assertEqual(self.button("team", ADMIN), ":team")
+            await self.update("/admin")
+            self.assertNotIn("01234567", self.screen()["text"])
+
     async def test_storage_alert_once_recovery_and_admin_dashboard(self):
         await self.ticket_with_history(3)
         actual = measure(self.db)

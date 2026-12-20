@@ -1,0 +1,54 @@
+name: Test bot
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sno-test-dev
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build and test without Telegram access
+        run: |
+          docker build --tag sno-test:ci .
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            --mount "type=bind,src=$PWD/test_bot.py,dst=/app/test_bot.py,readonly" \
+            sno-test:ci python -B -m unittest -q test_bot
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/dev' && github.repository == 'sno-mephi/snomephi_bot'
+    environment: dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Deploy tested revision and wait for fresh Telegram polling
+        env:
+          HOST: ${{ secrets.DEV_SSH_HOST }}
+          KEY: ${{ secrets.DEV_SSH_KEY }}
+          PIN: ${{ secrets.DEV_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/identity"
+          printf '%s\n' "$PIN" > "$RUNNER_TEMP/known_hosts"
+          unset KEY PIN
+          printf '%s\n' "$GITHUB_SHA" | ssh -T -F /dev/null \
+            -i "$RUNNER_TEMP/identity" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=sno-test-host \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=5 \
+            "sno-deploy@$HOST"
+          echo "Deployed dev at \`$GITHUB_SHA\` to sno-test" >> "$GITHUB_STEP_SUMMARY"
