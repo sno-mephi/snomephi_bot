@@ -138,7 +138,9 @@ def transaction(db):
         yield
         db.execute("COMMIT")
     except BaseException:
-        db.execute("ROLLBACK")
+        # SQLite may already have rolled back after an I/O error.
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
 
 

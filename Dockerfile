@@ -9,6 +9,8 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY --from=dependencies /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
+# /data is the only writable mount on the running bot.
+ENV SQLITE_TMPDIR=/data
 COPY main.py .
 COPY sno ./sno
 RUN chmod -R a+rX main.py sno

@@ -1,6 +1,7 @@
 import asyncio
 import datetime as dt
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -151,6 +152,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def flush(self):
         for job in self.db.execute("SELECT * FROM queue WHERE status='ready' ORDER BY id").fetchall():
             await deliver(self.db, self.api, job, TEAM)
+
+    def test_sqlite_auto_rollback_preserves_original_error(self):
+        with self.assertRaises(sqlite3.IntegrityError), transaction(self.db):
+            self.db.execute("INSERT OR ROLLBACK INTO topics VALUES (1,'Duplicate')")
+        self.assertFalse(self.db.in_transaction)
 
     async def test_confirmed_ticket_group_reply_and_version(self):
         await self.update("/start")

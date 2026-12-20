@@ -35,6 +35,14 @@ jobs:
           docker build --tag sno-test:ci .
           docker run --rm --network none --read-only --user 10001:10001 sno-test:ci \
             python -B -c "import main; from sno.telegram.screens import ROLE_IMAGE; ROLE_IMAGE.read_bytes()"
+          # Exercise SQLite spill files with the same writable path as the service.
+          docker run --rm -i --network none --read-only --user 10001:10001 \
+            --tmpfs /data:uid=10001,gid=10001,mode=0700 sno-test:ci python -B - <<'PY'
+          from sno.sqlite.database import connect
+          db = connect("/data/test.sqlite")
+          db.execute("PRAGMA temp.cache_size=8")
+          db.execute("CREATE TEMP TABLE spill AS SELECT zeroblob(1048576)")
+          PY
           docker run --rm --network none --read-only --tmpfs /tmp \
             --mount "type=bind,src=$PWD/test_bot.py,dst=/app/test_bot.py,readonly" \
             sno-test:ci python -B -m unittest -q test_bot

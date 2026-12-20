@@ -68,7 +68,7 @@ async def poll(receiver: Receiver, bot: Bot, stop: asyncio.Event):
             failures = 0
         except (*NETWORK_ERRORS, sqlite3.Error, OSError) as exc:
             failures += 1
-            logger.error("Poll failed: %s", type(exc).__name__)
+            logger.error("Poll failed: %s", getattr(exc, "sqlite_errorname", type(exc).__name__))
             delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else min(30, 2 ** min(failures, 5))
             await pause(stop, delay)
 
