@@ -6,10 +6,9 @@ from sno.domain import AccessDenied, Link, Post, PublicationStatus, Unavailable
 
 class PublicationStore(Protocol):
     def get(self, number: int) -> Post: ...
-    def review_id(self, number: int) -> int | None: ...
     def submit_review(self, number: int, now: int) -> None: ...
     def finish_review(self, number: int, editor: int | None) -> None: ...
-    def for_author(self, author: int) -> list[Post]: ...
+    def for_author(self, author: int, page: int) -> list[Post]: ...
     def drafts(self, author: int, page: int) -> list[Post]: ...
     def create(self, author: int, payload: dict, file: int | None) -> int: ...
     def replace(self, number: int, payload: dict, file: int | None) -> None: ...
@@ -28,8 +27,8 @@ class Editorial:
     store: PublicationStore
     author: int
 
-    def publications(self):
-        return self.store.for_author(self.author)
+    def publications(self, page: int):
+        return self.store.for_author(self.author, page)
 
     def drafts(self, page: int):
         return self.store.drafts(self.author, page)
@@ -43,7 +42,7 @@ class Editorial:
     def draft(self, number: int) -> Post:
         post = self.get(number)
         post.require_draft()
-        if self.store.review_id(number):
+        if post.review_id is not None:
             raise Unavailable
         return post
 
@@ -52,17 +51,14 @@ class Editorial:
         self.store.submit_review(number, now)
 
     def withdraw(self, number: int, revision: int):
-        self.require_review(number, revision)
-        self.get(number).require_draft()
+        post = self.get(number)
+        post.require_review(revision)
+        post.require_draft()
         self.store.finish_review(number, None)
 
-    def require_review(self, number: int, revision: int):
-        if self.store.review_id(number) != revision:
-            raise Unavailable
-
     def review(self, number: int, revision: int):
-        self.require_review(number, revision)
         post = self.store.get(number)
+        post.require_review(revision)
         if post.author == self.author:
             raise AccessDenied
         post.confirmable()

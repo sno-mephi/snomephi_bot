@@ -1,9 +1,10 @@
+import datetime as dt
 import os
 
 from sno.application.access import Role
 from sno.application.publishing import Editorial
 from sno.domain import TOPIC_LIMIT, AccessDenied, Post, Unavailable
-from sno.presentation import stamp
+from sno.presentation import MOSCOW, short, stamp
 from sno.storage import measure
 from sno.telegram.composer import Composition
 from sno.telegram.context import (
@@ -67,20 +68,41 @@ def dashboard(ctx: Context):
     )
 
 
-def publication_list(ctx: Context):
+def publication_label(post: Post) -> str:
+    if post.status == "scheduled":
+        when = (
+            dt.datetime.fromtimestamp(post.due, MOSCOW).strftime("%d.%m %H:%M")
+            if post.due
+            else "Запланирован"
+        )
+        return f"📅 {when}"
+    if post.status == "sent":
+        return "✅ Опубликован"
+    if post.review_id is not None:
+        return "🟡 Проверка"
+    return "✏️ Черновик"
+
+
+def publication_list(ctx: Context, page: int = 0):
+    posts = service(ctx).publications(page)
     rows = []
-    for p in service(ctx).publications():
-        if p.status == "draft":
-            label = "Черновик"
-        elif p.status == "scheduled":
-            label = stamp(p.due)
-        else:
-            label = "Опубликован"
-        rows.append([(f"№{p.id} · {topic_label(p, compact=True)} · {label}", f"post:{p.id}")])
+    for post in posts[:8]:
+        title = topic_label(post, compact=True)
+        if not post.topics:
+            title = " ".join(Composition(post.payload).text.split()) or post.payload.get("name") or title
+        label = f"{publication_label(post)} · №{post.id} {title}"
+        action = f"post:{post.id}:{page}" if page else f"post:{post.id}"
+        rows.append([(short(label, 41), action)])
+    nav = []
+    if page:
+        nav.append(("‹ Назад", f"posts:{page - 1}"))
+    if len(posts) > 8:
+        nav.append(("Далее ›", f"posts:{page + 1}"))
     ctx.say(
-        "Публикации · время московское" if rows else "Публикаций пока нет.",
+        "Публикации · время московское" if posts else "Публикаций пока нет.",
         *rows,
-        [("✍️ Создать пост", "newpost")],
+        nav,
+        [("✍️ Создать пост", "newpost", "success")],
         [("‹ Редакция", "admin")],
     )
 
@@ -108,22 +130,23 @@ def draft_list(ctx: Context, page: int):
     )
 
 
-def editor(ctx: Context, num):
+def editor(ctx: Context, num, page: int = 0):
     post = service(ctx).get(num)
     ctx.state_to(f"editing:{num}" if post.status == "draft" else "")
     view = [("Посмотреть пост", f"view:{num}")]
-    back = [("‹ Публикации", "posts")]
-    if revision := ctx.posts.review_id(num):
+    back = [("‹ Публикации", f"posts:{page}" if page else "posts")]
+    if revision := post.review_id:
         return ctx.say(
-            f"Пост №{num} на проверке. Пока редактор его не взял, можно вернуть в черновики.",
+            f"🟡 Пост №{num} на проверке. Пока редактор его не взял, можно вернуть в черновики.",
             view,
             [("Вернуть в черновики", f"withdraw:{num}:{revision}")],
             back,
         )
     if post.status == "sent":
         counts = ctx.outbox.totals(num)
+        published = f" · {stamp(post.published)} МСК" if post.published else ""
         return ctx.say(
-            f"Пост №{num} · {topic_label(post)}\nПринято Telegram — {counts.get('done', 0)}\n"
+            f"✅ Опубликован · №{num}{published}\n{topic_label(post)}\n\nПринято Telegram — {counts.get('done', 0)}\n"
             f"Ждут отправки — {counts.get('ready', 0)}\nОшибок — {counts.get('failed', 0)}\n"
             f"Отписались — {counts.get('skipped', 0)}",
             view,
@@ -131,7 +154,7 @@ def editor(ctx: Context, num):
         )
     if post.status == "scheduled":
         return ctx.say(
-            f"Пост №{num} · {topic_label(post)}\n🕒 Отправка {stamp(post.due)} МСК.\n\nЧтобы отменить отправку или изменить время, верните пост в черновики.",
+            f"📅 Запланирован · №{num}\n{topic_label(post)}\nОтправка {stamp(post.due)} МСК.\n\nЧтобы отменить отправку или изменить время, верните пост в черновики.",
             view,
             [("Вернуть в черновики", f"unschedule:{num}")],
             [("‹ Отложенные", "scheduled")],
@@ -141,7 +164,7 @@ def editor(ctx: Context, num):
     body = Composition(post.payload)
     excerpt = " ".join(body.text.split())[:110] or post.payload.get("name") or "Медиа без подписи"
     ctx.say(
-        f"Черновик №{num} · {topic_label(post)}\nПолучателей — {audience}\n\n{excerpt}",
+        f"✏️ Черновик №{num} · {topic_label(post)}\nПолучателей — {audience}\n\n{excerpt}",
         *editor_controls(post, body, ctx.access.allows(Role.EDITOR)),
         back,
     )
@@ -190,7 +213,7 @@ def admin_action(ctx: Context, action, num, extra):
         return ctx.say("Введите название новой темы до 32 символов.", [("Отменить", "admin")])
     if action == "posts":
         ctx.state_to()
-        return publication_list(ctx)
+        return publication_list(ctx, num)
     if action == "newpost":
         ctx.state_to("newpost")
         return ctx.say(
@@ -203,7 +226,7 @@ def admin_action(ctx: Context, action, num, extra):
 def post_action(ctx: Context, action: str, num: int, extra: int):
     editorial = service(ctx)
     if action == "post":
-        return editor(ctx, num)
+        return editor(ctx, num, extra)
     if action == "withdraw":
         editorial.withdraw(num, extra)
         return editor(ctx, num)
@@ -383,7 +406,7 @@ def review_action(ctx: Context, action: str, num: int, revision: int = 0):
                 [
                     (
                         f"№{post.id} · {name[:25]} · {topic_label(post, compact=True)}",
-                        f"review:{post.id}:{ctx.posts.review_id(post.id)}",
+                        f"review:{post.id}:{post.review_id}",
                     )
                 ]
             )

@@ -116,6 +116,11 @@ class Post:
     status: PublicationStatus
     due: int | None
     published: int | None
+    review_id: int | None = None
+
+    def require_review(self, revision: int):
+        if self.review_id != revision:
+            raise Unavailable
 
     def require_draft(self):
         if self.status != PublicationStatus.DRAFT:

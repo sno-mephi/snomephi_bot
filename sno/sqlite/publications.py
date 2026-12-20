@@ -5,11 +5,11 @@ from sno.domain import Link, Post, PublicationStatus, Topic, Unavailable
 from sno.sqlite.database import encode
 
 SELECT_POST = """
-    SELECT p.*, (
+    SELECT p.*, r.id AS review_id, (
         SELECT json_group_array(json_array(id,title))
         FROM (SELECT t.id,t.title FROM post_topics pt JOIN topics t ON t.id=pt.topic
               WHERE pt.post=p.id ORDER BY t.id)
-    ) AS topics FROM posts p"""
+    ) AS topics FROM posts p LEFT JOIN post_reviews r ON r.post=p.id"""
 
 
 def post(row: Row | None) -> Post:
@@ -24,6 +24,7 @@ def post(row: Row | None) -> Post:
         PublicationStatus(row["status"]),
         row["due"],
         row["published"],
+        row["review_id"],
     )
 
 
@@ -33,10 +34,6 @@ class Publications:
 
     def get(self, number):
         return post(self.db.execute(SELECT_POST + " WHERE p.id=?", (number,)).fetchone())
-
-    def review_id(self, number):
-        row = self.db.execute("SELECT id FROM post_reviews WHERE post=?", (number,)).fetchone()
-        return row[0] if row else None
 
     def review_count(self, editor):
         return self.db.execute(
@@ -49,7 +46,7 @@ class Publications:
     def reviews(self, editor, page):
         rows = self.db.execute(
             SELECT_POST
-            + " JOIN post_reviews r ON r.post=p.id WHERE p.author<>? ORDER BY r.submitted,p.id LIMIT 9 OFFSET ?",
+            + " WHERE r.id IS NOT NULL AND p.author<>? ORDER BY r.submitted,p.id LIMIT 9 OFFSET ?",
             (editor, page * 8),
         )
         return [post(row) for row in rows]
@@ -60,15 +57,27 @@ class Publications:
         if editor:
             self.db.execute("UPDATE posts SET author=? WHERE id=?", (editor, number))
 
-    def for_author(self, author):
+    def for_author(self, author, page):
         rows = self.db.execute(
-            SELECT_POST + " WHERE p.author=? ORDER BY p.status='sent',p.id DESC LIMIT 20", (author,)
+            SELECT_POST
+            + """
+            WHERE p.author=?
+            ORDER BY CASE
+                WHEN p.status='sent' THEN 3
+                WHEN p.status='scheduled' THEN 2
+                WHEN r.id IS NOT NULL THEN 1
+                ELSE 0 END,
+                CASE WHEN p.status='scheduled' THEN p.due END,
+                p.published DESC, p.id DESC
+            LIMIT 9 OFFSET ?""",
+            (author, page * 8),
         )
         return [post(row) for row in rows]
 
     def drafts(self, author, page):
         rows = self.db.execute(
-            SELECT_POST + " WHERE p.author=? AND p.status='draft' ORDER BY p.id DESC LIMIT 9 OFFSET ?",
+            SELECT_POST
+            + " WHERE p.author=? AND p.status='draft' AND r.id IS NULL ORDER BY p.id DESC LIMIT 9 OFFSET ?",
             (author, page * 8),
         )
         return [post(row) for row in rows]

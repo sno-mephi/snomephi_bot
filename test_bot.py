@@ -302,6 +302,61 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Publications(self.db).get(1).status, "draft")
             self.assertFalse(self.one("SELECT 1 FROM queue WHERE post=1"))
 
+    async def test_publications_show_real_status_first_and_keep_review_out_of_drafts(self):
+        posts = Publications(self.db)
+        due = int(dt.datetime(2030, 5, 24, 18, tzinfo=MOSCOW).timestamp())
+        for title in ("Кружки", "Без темы\nдлинный текст " * 8, "Школа", "Конкурс", "Афиша"):
+            number = posts.create(ADMIN, {"text": title}, None)
+            if number != 2:
+                posts.toggle_topic(number, 1)
+        posts.submit_review(1, now())
+        posts.schedule(3, due + 3600)
+        posts.schedule(4, due)
+        posts.mark_published(5, due - 86400)
+        for topic in range(2, 21):
+            posts.toggle_topic(5, topic)
+        posts.create(33, {"text": "Чужой пост"}, None)
+        await self.update("/admin", ADMIN)
+        await self.update(self.button("posts", ADMIN), ADMIN)
+        keyboard = self.screen(ADMIN)["reply_markup"]["inline_keyboard"]
+        labels = [r[0]["text"] for r in keyboard if r[0]["callback_data"].startswith("post:")]
+        self.assertTrue(labels[0].startswith("✏️ Черновик · №2 Без темы"))
+        self.assertNotIn("\n", labels[0])
+        self.assertEqual(
+            labels[1:],
+            [
+                "🟡 Проверка · №1 Афиша недели",
+                "📅 24.05 18:00 · №4 Афиша недели",
+                "📅 24.05 19:00 · №3 Афиша недели",
+                "✅ Опубликован · №5 Афиша недели +19",
+            ],
+        )
+        await self.update(self.button("post:5", ADMIN), ADMIN)
+        self.assertIn("✅ Опубликован · №5 · 23.05.2030 18:00 МСК", self.screen(ADMIN)["text"])
+        await self.update("/drafts", ADMIN)
+        self.assertNotIn("post:1", str(self.screen(ADMIN)))
+        await self.update(":posts", ADMIN)
+        await self.update(self.button("post:1", ADMIN), ADMIN)
+        await self.update(self.button("withdraw:", ADMIN), ADMIN)
+        await self.update("/drafts", ADMIN)
+        self.assertIn("post:1", str(self.screen(ADMIN)))
+
+    async def test_publications_reach_older_posts_and_return_to_same_page(self):
+        posts = Publications(self.db)
+        for i in range(21):
+            number = posts.create(ADMIN, {"text": f"Пост {i}"}, None)
+            posts.mark_published(number, 1700000000 + i)
+        await self.update(":posts", ADMIN)
+        self.assertEqual(self.button("post:", ADMIN), ":post:21")
+        await self.update(self.button("posts:1", ADMIN), ADMIN)
+        await self.update(self.button("posts:2", ADMIN), ADMIN)
+        self.assertNotIn("posts:3", str(self.screen(ADMIN)))
+        await self.update(self.button("post:1:", ADMIN), ADMIN)
+        await self.update(self.button("posts:", ADMIN), ADMIN)
+        self.assertEqual(self.button("post:", ADMIN), ":post:5:2")
+        await self.update(self.button("posts:1", ADMIN), ADMIN)
+        self.assertEqual(self.button("post:", ADMIN), ":post:13:1")
+
     async def test_scheduled_list_is_personal_and_ordered(self):
         posts = Publications(self.db)
         for i in range(23):
