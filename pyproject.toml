@@ -1,0 +1,18 @@
+[project]
+name = "snomephi-bot"
+version = "0.1.0"
+description = "Telegram-бот СНО НИЯУ МИФИ"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aiogram==3.34.0",
+    "aiohttp==3.14.5",
+]
+
+[dependency-groups]
+dev = ["ruff==0.17.8", "ty==1.5.0"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 110

@@ -24,7 +24,7 @@ def menu_for(state: str, *, access: Access, dialog: bool, now: int) -> tuple[str
         return ("drafts", "cancel")
     if dialog:
         return ("chat", "end", "menu")
-    if mode in ("rolepick", "roles", "revoke") and access.allows(Role.ADMIN):
+    if mode in ("rolepick", "roles", "revoke", "invite") and access.allows(Role.ADMIN):
         return ("team", "cancel")
     keys = list(HOME)
     if access.allows(Role.ADMIN):

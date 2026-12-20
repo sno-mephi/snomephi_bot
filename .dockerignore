@@ -1,7 +1,9 @@
 *
-!requirements.txt
+!pyproject.toml
+!uv.lock
 !main.py
 !sno/
 !sno/**/*.py
 **/__pycache__/
 !sno/export/*.html
+!sno/telegram/roles.png

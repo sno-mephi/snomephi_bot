@@ -98,9 +98,9 @@ class Team:
         return before
 
     def require_inviter(self, role: Role):
-        if role not in tuple(Role) or not role & ASSIGNABLE:
+        if not role or int(role) & ~int(ASSIGNABLE):
             raise AccessDenied
-        Access(self.store.member(self.actor).roles).require(Role.OWNER if role == Role.ADMIN else Role.ADMIN)
+        Access(self.store.member(self.actor).roles).require(Role.OWNER if role & Role.ADMIN else Role.ADMIN)
 
     def applicant(self, person: int, role: Role) -> Member:
         self.require_inviter(role)

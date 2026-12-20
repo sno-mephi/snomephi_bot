@@ -1472,7 +1472,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.share(person, request)
         self.assertFalse(self.one("SELECT 1 FROM staff WHERE person=?", person))
         await self.share(person, await self.open_picker())
-        self.assertIn("Анна Иванова @anna", self.screen(ADMIN)["text"])
+        self.assertIn("Анна Иванова @anna", self.screen(ADMIN)["caption"])
         await self.choose(Role.MODERATOR)
         stale = self.button("save:", ADMIN)
         await self.choose(Role.ANALYST)
@@ -1530,6 +1530,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update(":links", 33)
         self.assertNotIn("Администратор", str(self.screen(33)))
         await self.update(":link:4", 33)
+        await self.update(self.button("makelink:", 33), 33)
         invitation = self.screen(33)["text"].split("?start=")[1].split()[0]
         for person in (44, 44, 55):
             await self.update("/start " + invitation, person)
@@ -1668,6 +1669,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.revoke(33)
         await self.grant(44, Role.MODERATOR)
         await self.update(":link:2", ADMIN)
+        await self.update(self.button("makelink:", ADMIN), ADMIN)
         invitation = self.screen(ADMIN)["text"].split("?start=")[1].split()[0]
         await self.update("/start " + invitation, 55)
         dest = self.directory / "another"
@@ -1707,6 +1709,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_invite_and_notification_do_not_interrupt_owner_input(self):
         await self.update(":link:1", ADMIN)
+        await self.update(self.button("makelink:", ADMIN), ADMIN)
         invitation = self.screen(ADMIN)["text"].split("?start=")[1].split()[0]
         await self.update("/post", ADMIN)
         await self.update("/start " + invitation, 33)
@@ -1786,3 +1789,82 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM people WHERE state LIKE 'live:%'"))
         await self.update("Новый вопрос")
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=33 AND payload LIKE '%Новый вопрос%'"))
+
+    def invite_role(self, role, actor=ADMIN):
+        prefix = self.button("pickrole:", actor).rsplit(":", 1)[0]
+        return f"{prefix}:{int(role)}"
+
+    async def test_multirole_invite_shows_one_guide_and_grants_one_request(self):
+        await self.grant(33, Role.AUTHOR)
+        await self.update(":links", ADMIN)
+        self.assertNotIn("makelink:", str(self.screen(ADMIN)))
+        await self.flush()
+        self.assertEqual(len(self.api.calls("sendPhoto")), 1)
+        upload = self.api.calls("sendPhoto")[0]["photo"]
+        data = b"".join([chunk async for chunk in upload.read(self.api)])
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        message = Outbox(self.db).visible_screen(ADMIN)[0]
+        for role in (Role.EDITOR, Role.MODERATOR):
+            await self.update(self.invite_role(role), ADMIN, source=message)
+            await self.flush()
+        self.assertEqual(len(self.api.calls("sendPhoto")), 1)
+        self.assertEqual([r["message_id"] for r in self.api.calls("editMessageCaption")], [message, message])
+        self.assertEqual(str(self.screen(ADMIN)).count("✅"), 2)
+        self.assertFalse(self.one("SELECT 1 FROM role_links"))
+        await self.update(self.button("makelink:", ADMIN), ADMIN)
+        await self.flush()
+        summary = "Редактор, Модератор"
+        self.assertIn(summary, self.screen(ADMIN)["text"])
+        invitation = self.screen(ADMIN)["text"].split("?start=")[1].split()[0]
+        await self.update(self.button("links:", ADMIN), ADMIN)
+        self.assertEqual(str(self.screen(ADMIN)).count("✅"), 2)
+        await self.update("/start " + invitation, 33)
+        self.assertIn(summary, self.screen(33)["text"])
+        self.assertEqual(self.roles_of(33), Role.AUTHOR)
+        self.assertEqual(self.receiver.directory.pending(), 1)
+        await self.update(":requests", ADMIN)
+        self.assertIn(summary, str(self.screen(ADMIN)))
+        await self.update(self.button("request:", ADMIN), ADMIN)
+        self.assertIn(summary, self.screen(ADMIN)["text"])
+        await self.update(self.button("approve:", ADMIN), ADMIN)
+        self.assertEqual(self.roles_of(33), Role.EDITOR | Role.MODERATOR | Role.AUTHOR)
+        self.assertEqual(self.receiver.directory.pending(), 0)
+        await self.update("/start " + invitation, 33)
+        self.assertIn("уже есть", self.screen(33)["text"])
+        self.assertEqual(self.receiver.directory.pending(), 0)
+
+    async def test_invite_can_clear_roles_and_rejects_stale_confirmations(self):
+        await self.update(":links", ADMIN)
+        await self.update(self.invite_role(Role.AUTHOR), ADMIN)
+        stale = self.button("makelink:", ADMIN)
+        await self.update(self.invite_role(Role.AUTHOR), ADMIN)
+        self.assertNotIn("makelink:", str(self.screen(ADMIN)))
+        await self.update(stale, ADMIN)
+        await self.update(self.invite_role(Role.ANALYST), ADMIN)
+        await self.update(stale, ADMIN)
+        await self.update(":links", ADMIN)
+        await self.update(self.invite_role(Role.AUTHOR), ADMIN)
+        await self.update(stale, ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM role_links"))
+        await self.update(self.button("makelink:", ADMIN), ADMIN)
+        self.assertEqual(self.one("SELECT role FROM role_links")[0], Role.AUTHOR)
+
+    async def test_invite_multiple_roles_never_bypasses_owner_rights(self):
+        await self.grant(33, Role.ADMIN)
+        for mask, actor in ((3, 33), (33, ADMIN), (64, ADMIN)):
+            await self.update(f":links:{mask}", actor)
+            self.assert_denied()
+        await self.update(":links", 33)
+        await self.update(self.invite_role(Role.MODERATOR, 33), 33)
+        await self.update(self.invite_role(Role.ADMIN, 33), 33)
+        self.assert_denied()
+        await self.update(self.invite_role(Role.EDITOR, 33), 33)
+        await self.update(self.button("makelink:", 33), 33)
+        self.assertEqual(self.one("SELECT role FROM role_links")[0], Role.MODERATOR | Role.EDITOR)
+        invitation = self.screen(33)["text"].split("?start=")[1].split()[0]
+        await self.update("/start " + invitation, 44)
+        await self.update(":decline:1", ADMIN)
+        self.assertEqual(self.roles_of(44), Role.USER)
+        self.assertIn(
+            "Редактор, Модератор", self.one("SELECT payload FROM queue WHERE chat=44 ORDER BY id DESC")[0]
+        )

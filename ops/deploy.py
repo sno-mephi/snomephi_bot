@@ -57,7 +57,17 @@ def build(revision):
             raise RuntimeError("Branch moved during fetch")
         # No checkout, Docker socket, data, token or server configuration in the build context.
         source = subprocess.check_output(
-            [*git, "archive", revision, "Dockerfile", ".dockerignore", "requirements.txt", "main.py", "sno"],
+            [
+                *git,
+                "archive",
+                revision,
+                "Dockerfile",
+                ".dockerignore",
+                "pyproject.toml",
+                "uv.lock",
+                "main.py",
+                "sno",
+            ],
             timeout=30,
         )
         iid = Path(work) / "image"

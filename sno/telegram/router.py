@@ -201,7 +201,7 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return menu(ctx)
     action, _, arguments = ctx.state.partition(":")
     number, _, position = arguments.partition(":")
-    if action in ("rolepick", "roles", "revoke"):
+    if action in ("rolepick", "roles", "revoke", "invite"):
         ctx.access.require(Role.ADMIN)
         if text == "Отмена":
             return team.directory(ctx)

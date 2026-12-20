@@ -1,15 +1,20 @@
 """A single replaceable navigation message, independent of correspondence."""
 
 import logging
+from pathlib import Path
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import FSInputFile, InlineKeyboardMarkup
 
 from sno.sqlite.outbox import Outbox
 from sno.telegram.api import METHODS, NETWORK_ERRORS, render
 
 logger = logging.getLogger(__name__)
+
+# A serializable reference in the outbox. Only this packaged asset may be opened.
+ROLE_GUIDE = "asset:role-guide-v1"
+ROLE_IMAGE = Path(__file__).with_name("roles.png")
 
 
 def editable(body: dict) -> bool:
@@ -20,7 +25,15 @@ def editable(body: dict) -> bool:
 
 async def edit(bot: Bot, chat: int, message: int, body: dict) -> int | None:
     try:
-        result = await bot.edit_message_text(chat_id=chat, message_id=message, **body)
+        if body.get("photo") == ROLE_GUIDE:
+            result = await bot.edit_message_caption(
+                chat_id=chat,
+                message_id=message,
+                caption=body["caption"],
+                reply_markup=body.get("reply_markup"),
+            )
+        else:
+            result = await bot.edit_message_text(chat_id=chat, message_id=message, **body)
         return message if isinstance(result, bool) else result.message_id
     except TelegramBadRequest as exc:
         description = exc.message.lower()
@@ -60,11 +73,14 @@ async def show(bot: Bot, outbox: Outbox, chat: int, request: dict) -> int:
     if message and previous and message >= anchor:
         if previous == body:
             return message
-        if editable(body) and editable(previous):
+        same_guide = previous.get("photo") == body.get("photo") == ROLE_GUIDE
+        if same_guide or (editable(body) and editable(previous)):
             edited = await edit(bot, chat, message, body)
             if edited:
                 return edited
     method, params = render(body)
+    if body.get("photo") == ROLE_GUIDE:
+        params["photo"] = FSInputFile(ROLE_IMAGE)
     result = await bot(METHODS[method](chat_id=chat, disable_notification=True, **params))
     if message and result.message_id != message:
         await retire(bot, chat, message)
