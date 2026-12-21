@@ -72,21 +72,46 @@ async def supervise(stop: asyncio.Event, work, *args, **kwargs):
             await pause(stop, wait)
 
 
-async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int):
+async def claim_polling(lock, ready_dir: Path | None):
+    """Warm the replacement first. Only the lock holder may open SQLite or fetch updates."""
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not ready_dir:
+            raise
+        (ready_dir / "standby").touch()
+        async with asyncio.timeout(120):
+            while True:
+                await asyncio.sleep(0.1)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    continue
+
+
+async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int, lock):
     me = await bot.get_me()
     if me.id != int(os.environ["EXPECTED_BOT_ID"]) or (await bot.get_webhook_info()).url:
         raise ValueError("Wrong bot or active webhook")
+    channel = (await bot.get_chat(team)).type == "channel"
     member = await bot.get_chat_member(chat_id=team, user_id=me.id)
     if member.status not in ("member", "administrator", "creator"):
         raise ValueError("Bot is not a member of the configured team")
+    ready_dir = Path("/run/sno") if os.getenv("SNO_WARM_START") == "1" else None
+    if ready_dir and not (directory / "sno.sqlite").is_file():
+        raise ValueError("Missing production database")
+    await claim_polling(lock, ready_dir)
     with contextlib.closing(connect(directory / "sno.sqlite")) as db:
+        if ready_dir and (setting(db, "bot") != str(me.id) or setting(db, "team") != str(team)):
+            raise ValueError("Wrong production database")
         initialize(db, me.id, team)
         # Keep a competing writer from blocking the entire asyncio event loop for 30 seconds.
         db.execute("PRAGMA busy_timeout=250")
         receiver = VersionedReceiver(
             db, team, admins, me.username or "", directory, owner, os.getenv("OWNER_CONTACT", "")
         )
-        menus = CommandMenus(CommandScopes(db), team, admins, owner)
+        menus = CommandMenus(CommandScopes(db), team, admins, owner, channel=channel)
         stop = asyncio.Event()
         for sig in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -95,7 +120,7 @@ async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int
         )
         traffic = Traffic(db)
         bot.session.middleware(traffic)
-        incoming = Incoming(receiver)
+        incoming = Incoming(receiver, ready_dir)
         async with asyncio.TaskGroup() as group:
             group.create_task(supervise(stop, receiver.transitions))
             group.create_task(supervise(stop, receiver.timers))
@@ -103,9 +128,12 @@ async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int
             group.create_task(supervise(stop, sender, db, bot, team, traffic))
             group.create_task(supervise(stop, scheduler, db, gate=receiver.open))
             group.create_task(supervise(stop, snapshots, db, directory, receiver))
-            group.create_task(supervise(stop, incoming.poll, bot))
+            poller = group.create_task(supervise(stop, incoming.poll, bot))
             for _ in range(WORKERS):
                 group.create_task(supervise(stop, incoming.work, bot))
+            await stop.wait()
+            # Telegram retains unacknowledged updates. Let workers finish their current commits.
+            poller.cancel()
 
 
 async def main():
@@ -121,9 +149,8 @@ async def main():
         raise ValueError("Check TEAM_CHAT_ID and ADMIN_IDS")
     owner = int(os.environ.get("OWNER_ID") or (next(iter(admins)) if len(admins) == 1 else 0))
     with (directory / "bot.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         async with Bot(token) as bot:
-            await run(bot, directory, team, admins, owner)
+            await run(bot, directory, team, admins, owner, lock)
 
 
 if __name__ == "__main__":

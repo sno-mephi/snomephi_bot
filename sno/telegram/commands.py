@@ -53,7 +53,16 @@ def commands(keys: tuple[str, ...]):
 
 
 class CommandMenus:
-    def __init__(self, store: CommandScopes, team: int, admins: set[int], owner: int | None = None):
+    def __init__(
+        self,
+        store: CommandScopes,
+        team: int,
+        admins: set[int],
+        owner: int | None = None,
+        *,
+        channel: bool = False,
+    ):
+        self.channel = channel
         self.versioned = owner is not None
         self.store = store
         self.team = team
@@ -85,6 +94,8 @@ class CommandMenus:
         if self.versioned and not migrated(self.store.db):
             basic = ("start", "help")
             for chat, keys in ((0, basic), (self.team, ()), (self.owner, basic + ("migrate",))):
+                if self.channel and chat == self.team:
+                    continue
                 if self.applied.get(chat) != keys:
                     yield chat, keys
             for row in self.store.candidates(self.admins):
@@ -93,7 +104,7 @@ class CommandMenus:
             return
         if self.applied.get(0) != HOME:
             yield 0, HOME
-        if self.applied.get(self.team) != ("inbox",):
+        if not self.channel and self.applied.get(self.team) != ("inbox",):
             yield self.team, ("inbox",)
         for row in self.store.candidates(self.admins):
             chat = row["id"]

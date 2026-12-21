@@ -12,10 +12,13 @@ import time
 from pathlib import Path
 
 REPO = "https://github.com/sno-mephi/snomephi_bot.git"
-ROOT = Path("/opt/sno-test")
-SERVICE = "sno-test"
-PREVIOUS = "sno-test-previous"
-ENTRY = "/usr/local/sbin/sno-test-deploy"
+# Separate root-owned entry points and SSH keys. The caller can only supply a revision.
+PRODUCTION = Path(__file__).name == "sno-prod-deploy"
+SERVICE = "sno-prod" if PRODUCTION else "sno-test"
+REF = "refs/heads/main" if PRODUCTION else "refs/heads/dev"
+ROOT = Path("/opt") / SERVICE
+PREVIOUS = f"{SERVICE}-previous"
+ENTRY = f"/usr/local/sbin/{SERVICE}-deploy"
 POLL = """import sqlite3,time
 db=sqlite3.connect('file:/data/sno.sqlite?mode=ro',uri=True)
 last=int(db.execute("SELECT value FROM meta WHERE key='poll'").fetchone()[0])
@@ -35,6 +38,7 @@ def docker(*args):
 def inspect_service(name):
     info = json.loads(docker("container", "inspect", name))[0]
     mounts = {m["Destination"]: m["Source"] for m in info["Mounts"]}
+    mounts.pop("/run/sno", None)
     if mounts != {"/data": str(ROOT / "data"), "/run/token": str(ROOT / "token")}:
         raise RuntimeError("Unexpected container mounts")
     if info["Config"]["User"] != "10001:10001":
@@ -43,16 +47,16 @@ def inspect_service(name):
 
 
 def check_head(revision):
-    head = run("git", "ls-remote", "--exit-code", REPO, "refs/heads/dev").split()[0]
+    head = run("git", "ls-remote", "--exit-code", REPO, REF).split()[0]
     if head != revision:
-        raise RuntimeError("Only the current dev commit may be deployed")
+        raise RuntimeError("Only the current branch head may be deployed")
 
 
 def build(revision):
     with tempfile.TemporaryDirectory() as work:
         git = ("git", "-C", work)
         run(*git, "init", "--bare", "--quiet")
-        run(*git, "fetch", "--quiet", "--depth=1", "--no-tags", REPO, "refs/heads/dev")
+        run(*git, "fetch", "--quiet", "--depth=1", "--no-tags", REPO, REF)
         if run(*git, "rev-parse", "FETCH_HEAD") != revision:
             raise RuntimeError("Branch moved during fetch")
         # No checkout, Docker socket, data, token or server configuration in the build context.
@@ -115,8 +119,12 @@ def build(revision):
 
 
 def candidate(image, revision):
+    options = []
+    if PRODUCTION:
+        options = ["--tmpfs", "/run/sno:uid=10001,gid=10001,mode=0700,size=1m", "--env", "SNO_WARM_START=1"]
     return docker(
         "create",
+        *options,
         "--user",
         "10001:10001",
         "--read-only",
@@ -173,6 +181,24 @@ def wait_ready(container, started):
     raise RuntimeError("No fresh Telegram poll")
 
 
+def wait_marker(container, marker, seconds=60):
+    # The marker lives in the candidate's private tmpfs. The old process cannot set it.
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if docker("inspect", "-f", "{{.State.Running}}", container) != "true":
+            break
+        check = subprocess.run(
+            ["docker", "exec", container, "test", "-f", f"/run/sno/{marker}"],
+            check=False,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        )
+        if check.returncode == 0:
+            return
+        time.sleep(0.35)
+    raise RuntimeError(f"Candidate did not reach {marker}")
+
+
 def deploy(revision):
     check_head(revision)
     current = inspect_service(SERVICE)
@@ -188,44 +214,57 @@ def deploy(revision):
         if previous["State"]["Running"]:
             raise RuntimeError("Unexpected active rollback container")
         docker("rm", previous["Id"])
+    if PRODUCTION:
+        if not current["State"]["Running"]:
+            raise RuntimeError("The live bot must hold the polling lock")
+        # SQLite's online backup API also captures the JSON journal and the update cursor.
+        docker("exec", old, "python", "-B", "-m", "sno.sqlite.database", "backup", "--data", "/data")
     new = candidate(image, revision)
     try:
+        if PRODUCTION:
+            docker("start", new)
+            wait_marker(new, "standby")
+            check_head(revision)
         docker("stop", old)
-        # Snapshot the stopped database with the existing, known-good application.
-        docker(
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--user",
-            "10001:10001",
-            "--read-only",
-            "--cap-drop",
-            "ALL",
-            "--mount",
-            f"type=bind,src={ROOT}/data,dst=/data",
-            inspect_service(old)["Image"],
-            "python",
-            "-B",
-            "-m",
-            "sno.sqlite.database",
-            "backup",
-            "--data",
-            "/data",
-        )
+        if not PRODUCTION:
+            docker(
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                "10001:10001",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--mount",
+                f"type=bind,src={ROOT}/data,dst=/data",
+                current["Image"],
+                "python",
+                "-B",
+                "-m",
+                "sno.sqlite.database",
+                "backup",
+                "--data",
+                "/data",
+            )
         docker("rename", old, PREVIOUS)
         docker("rename", new, SERVICE)
-        started = int(time.time())
-        docker("start", new)
-        wait_ready(new, started)
+        if PRODUCTION:
+            wait_marker(new, "polling")
+        else:
+            started = int(time.time())
+            docker("start", new)
+            wait_ready(new, started)
         docker("update", "--restart", "unless-stopped", new)
     except Exception:
         if docker("inspect", "-f", "{{.State.Running}}", new) == "true":
             docker("stop", new)
         if docker("inspect", "-f", "{{.Name}}", old) != "/" + SERVICE:
-            docker("rename", new, "sno-test-failed-" + new[:12])
+            docker("rename", new, f"{SERVICE}-failed-" + new[:12])
             docker("rename", old, SERVICE)
-        docker("start", old)
+        if docker("inspect", "-f", "{{.State.Running}}", old) != "true":
+            docker("start", old)
         docker("rm", new)
         raise
 
@@ -238,15 +277,15 @@ def main():
     revision = sys.stdin.buffer.readline(42)
     signal.alarm(0)
     if not re.fullmatch(rb"[0-9a-f]{40}\n", revision):
-        raise SystemExit("Expected one dev commit")
+        raise SystemExit("Expected one commit SHA")
     sha = revision.strip().decode("ascii")
     # Keep the transaction alive on disconnect. The fixed unit also prevents overlapping switches.
     result = subprocess.run(
-        ["systemd-run", "--unit=sno-test-deploy", "--collect", "--quiet", "--wait", ENTRY, sha], check=False
+        ["systemd-run", f"--unit={SERVICE}-deploy", "--collect", "--quiet", "--wait", ENTRY, sha], check=False
     )
     if result.returncode:
-        raise SystemExit("Deployment failed. See the sno-test-deploy journal.")
-    print("Verified sno-test at", sha)
+        raise SystemExit(f"Deployment failed. See the {SERVICE}-deploy journal.")
+    print(f"Verified {SERVICE} at", sha)
 
 
 if __name__ == "__main__":

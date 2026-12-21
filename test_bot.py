@@ -2581,3 +2581,64 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(migrated(self.db))
         self.assertFalse(self.receiver.migration.source.users[STUDENT]["it"])
         self.assertTrue(self.receiver.open.is_set())
+
+    async def test_overlapping_registration_keeps_name_and_historical_topic(self):
+        folder = self.directory / "db_test"
+        folder.mkdir()
+        row = {"id": STUDENT, "magistracy": True}
+        original = {"named": {**row, "name": "Иван"}, "partial": row}
+        (folder / "usercoll.json").write_text(json.dumps(original))
+        migration = self.versions()
+        self.assertEqual(migration.source.users[STUDENT]["name"], "Иван")
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        self.assertIsNone(self.versions())
+        self.assertEqual(self.one("SELECT alias FROM people WHERE id=?", STUDENT)[0], "Иван")
+        self.assertTrue(
+            self.one(
+                "SELECT 1 FROM subscriptions JOIN topics ON topic=id WHERE person=? AND title='Магистратура'",
+                STUDENT,
+            )
+        )
+
+    async def test_conflicting_registrations_fail_closed(self):
+        folder = self.directory / "db_test"
+        folder.mkdir()
+        path = folder / "usercoll.json"
+        for conflicting in ({"access_level": 1}, {"name": "Борис"}, {"it": False}):
+            row = {"id": STUDENT, "name": "Иван", "it": True}
+            path.write_text(json.dumps({"a": row, "b": {**row, **conflicting}}))
+            with self.assertRaises(ValueError):
+                self.versions()
+
+    async def test_channel_keeps_private_owner_commands_and_old_reply_links(self):
+        self.versions()
+        await self.register_legacy()
+        menus = CommandMenus(CommandScopes(self.db), TEAM, {ADMIN}, ADMIN, channel=True)
+        self.assertNotIn(TEAM, dict(menus.changes(now())))
+        self.assertIn("migrate", dict(menus.changes(now()))[ADMIN])
+        await self.update("/start 11_721", ADMIN)
+        await self.update("Ответ по старой карточке", ADMIN)
+        self.assertFalse(
+            self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%старой карточке%'", STUDENT)
+        )
+        await self.update(":send_anonymously", ADMIN)
+        self.assertTrue(
+            self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%старой карточке%'", STUDENT)
+        )
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+
+    async def test_standby_cannot_start_polling_before_lock_release(self):
+        from main import claim_polling
+
+        path = self.directory / "bot.lock"
+        with path.open("a") as active, path.open("a") as replacement:
+            await claim_polling(active, None)
+            task = asyncio.create_task(claim_polling(replacement, self.directory))
+            await asyncio.sleep(0)
+            self.assertTrue((self.directory / "standby").is_file())
+            self.assertFalse(task.done())
+            active.close()
+            await asyncio.wait_for(task, 2)
+            with path.open("a") as duplicate, self.assertRaises(BlockingIOError):
+                await claim_polling(duplicate, None)

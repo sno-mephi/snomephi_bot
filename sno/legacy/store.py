@@ -91,11 +91,23 @@ class Collections:
 
     def index(self):
         self.users = {}
-        for record in self.usercoll.values():
+        duplicates = []
+        for key, record in self.usercoll.items():
             uid = int(record["id"])
-            if uid in self.users:
-                raise ValueError("Duplicate legacy user")
-            self.users[uid] = record
+            if uid not in self.users:
+                self.users[uid] = record
+                continue
+            # A second registration can leave a strict subset of the full profile.
+            # Never guess between different permissions, names or subscription choices.
+            existing = self.users[uid]
+            if uid <= 0 or existing.get("access_level") != record.get("access_level"):
+                raise ValueError("Conflicting legacy identities")
+            if not (existing.items() <= record.items() or record.items() <= existing.items()):
+                raise ValueError("Conflicting legacy profiles")
+            existing.update(record)
+            duplicates.append(key)
+        for key in duplicates:
+            del self.usercoll[key]
 
     def reload_users(self, owner: int):
         self.usercoll = decode(self.files["usercoll"].read_text(encoding="utf-8"))

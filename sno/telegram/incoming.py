@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from pathlib import Path
 from sqlite3 import Row
 
 from aiogram import Bot
@@ -45,17 +46,22 @@ def chat_id(raw: dict) -> int:
 
 
 class Incoming:
-    def __init__(self, receiver: Receiver):
+    def __init__(self, receiver: Receiver, ready_dir: Path | None = None):
+        self.ready_dir = ready_dir
         self.receiver = receiver
         self.inbox = receiver.inbox
         self.busy: set[int] = set()
         self.wake = asyncio.Event()
 
     async def poll(self, bot: Bot, stop: asyncio.Event):
+        first = True
         while not stop.is_set():
-            request = FetchUpdates(offset=self.inbox.offset(int(time.time())))
+            request = FetchUpdates(offset=self.inbox.offset(int(time.time())), timeout=0 if first else 15)
             batch = await bot(request, request_timeout=40)
             self.inbox.store([(chat_id(item), item) for item in batch], int(time.time()))
+            if first and self.ready_dir:
+                (self.ready_dir / "polling").touch()
+            first = False
             if batch:
                 self.wake.set()
             await asyncio.sleep(0)

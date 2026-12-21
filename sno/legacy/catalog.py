@@ -17,7 +17,7 @@ TAGS = {
     "tours": "Экскурсии",
     "scientific_seminars": "Научные семинары",
 }
-TOPIC_NAMES = {**TAGS, "clubs": "Кружки и проекты"}
+TOPIC_NAMES = {**TAGS, "clubs": "Кружки и проекты", "magistracy": "Магистратура"}
 WEEK = "Мероприятия недели"
 SETTINGS = "Настройка рассылки"
 EDITOR = "Рассылка уведомлений"

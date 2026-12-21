@@ -142,14 +142,17 @@ class Interaction:
         ]
 
     def mark(self, uid, num, message):
-        case = self.tickets.get(num)
-        case.require_owner(uid)
+        if num:
+            self.tickets.get(num).require_owner(uid)
+        elif uid not in self.store.users or uid <= 0:
+            raise Unavailable
+        # Older cards use the channel message ID in their link, before cases existed.
         self.outbox.enqueue(
             self.team,
             "editMessageReplyMarkup",
             {
                 "message_id": message,
-                "reply_markup": keyboard(*self.card(uid, num, self.user.get("name") or "СНО")),
+                "reply_markup": keyboard(*self.card(uid, num or message, self.user.get("name") or "СНО")),
             },
         )
 
@@ -198,10 +201,17 @@ class Interaction:
         if not user or target <= 0:
             return self.say("Такого пользователя нет в системе!")
         if number:
-            self.tickets.get(number).require_owner(target)
-            message = self.outbox.card(self.team, number)
-            if message:
-                self.mark(target, number, message)
+            try:
+                case = self.tickets.get(number)
+            except Unavailable:
+                # The pre-upgrade link gives a recipient but no verifiable case or message.
+                number = None
+            else:
+                case.require_owner(target)
+                message = self.outbox.card(self.team, number)
+                if message:
+                    self.mark(target, number, message)
+        self.reset()
         self.user["status"] = ["writing_to", str(target), None]
         self.user["reply_ticket"] = number
         self.say(
@@ -343,8 +353,11 @@ class Interaction:
             return self.say(
                 "Забыли предупредить: бот поддерживает отправку только текстовых сообщений или вложений в виде файлов. "
             )
-        if self.moderator and status and status[0] == "writing_to":
-            return self.preview(body, file)
+        if status and status[0] == "writing_to":
+            if self.moderator:
+                return self.preview(body, file)
+            self.reset()
+            return self.say("Ответ не отправлен. Проверьте права через администратора.")
         if "name" not in self.user:
             if not text or len(text) > 200:
                 return self.say("Введите свое ФИО.")
@@ -362,8 +375,7 @@ class Interaction:
         if chat == self.team:
             if self.moderator and (m := re.fullmatch(r"question_answered\?uid=(\d{1,15})", data)):
                 ticket = self.outbox.ticket_for_reply(self.team, source)
-                if ticket:
-                    self.mark(int(m[1]), ticket, source)
+                self.mark(int(m[1]), ticket, source)
             return
         if not self.user or self.user.get("_resume"):
             raise Unavailable

@@ -26,7 +26,11 @@ class Deployment(unittest.TestCase):
     def docker(self, *args):
         self.events.append(args)
         if args[0] == "inspect":
-            return "true" if "Running" in args[2] else "/sno-test-previous"
+            if "Running" in args[2]:
+                return "false" if ("stop", args[-1]) in self.events else "true"
+            return (
+                "/sno-test-previous" if ("rename", "old", "sno-test-previous") in self.events else "/sno-test"
+            )
         return ""
 
     def test_repeat_delivery_checks_poll_without_restart(self):
@@ -58,3 +62,27 @@ class Deployment(unittest.TestCase):
         self.ready.assert_called_once()
         self.assertNotIn(("start", "old"), self.events)
         self.assertEqual(self.events[-1], ("update", "--restart", "unless-stopped", "new"))
+
+    def test_production_warms_before_stop_and_waits_for_own_poll(self):
+        def mark(container, name):
+            self.events.append((container, name))
+
+        with patch.object(deploy, "PRODUCTION", True), patch.object(deploy, "wait_marker", side_effect=mark):
+            deploy.deploy("revision")
+        backup = next(i for i, event in enumerate(self.events) if "backup" in event)
+        self.assertLess(backup, self.events.index(("start", "new")))
+        self.assertLess(self.events.index(("new", "standby")), self.events.index(("stop", "old")))
+        self.assertLess(self.events.index(("stop", "old")), self.events.index(("new", "polling")))
+        self.assertEqual(self.events[-1], ("update", "--restart", "unless-stopped", "new"))
+
+    def test_broken_standby_keeps_live_process(self):
+        with (
+            patch.object(deploy, "PRODUCTION", True),
+            patch.object(deploy, "wait_marker", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            deploy.deploy("revision")
+        self.assertNotIn(("stop", "old"), self.events)
+        self.assertNotIn(("start", "old"), self.events)
+        self.assertIn(("stop", "new"), self.events)
+        self.assertIn(("rm", "new"), self.events)
