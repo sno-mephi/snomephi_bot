@@ -15,6 +15,7 @@ from sno.telegram.limits import validate, visible
 MAIN = "alert_creator main"
 TIMED = "salert-creators main"
 CANCEL = ("Отмена", "reset_status")
+LEAVE = ("Выйти из редактора", "leave_editor")
 
 
 def broadcast(store: Collections, post: dict, tags=(), number=None) -> int:
@@ -60,7 +61,25 @@ class Editor:
         record = publication(post, self.uid, "sent" if tags else "scheduled", titles)
         return save_publication(self.store.db, record, topics, int(time.time()))
 
+    def has_content(self):
+        post = self.post
+        return any(post.get(key) for key in ("text", "photo", "keyboard", "buttons", "time", "name", "tags"))
+
+    def leave(self):
+        keep = self.has_content()
+        fields = ("status", "salert", "alert_uid")
+        saved = {key: self.user.pop(key) for key in fields if key in self.user}
+        if keep:
+            self.user["_paused_alert"] = saved
+            return "Черновик сохранён. Вернуться к нему можно через /new_alert."
+        return "Конструктор рассылки закрыт."
+
     def start(self, timed: bool):
+        if saved := self.user.pop("_paused_alert", None):
+            self.user.update(saved)
+            return self.main()
+        if draft(self.user) is not None and (self.timed == timed or self.has_content()):
+            return self.main()
         if (
             self.store.returning
             and timed
@@ -151,7 +170,10 @@ class Editor:
                     rows.append([("Поставить в очередь! (нелья редачить)", "salert planning add")])
                 else:
                     rows.append([("Установить имя задачи", "salerts set job name")])
-        self.display(body + "\n\nВыберите дальнейшее действие:", rows + [[CANCEL]], photo)
+        rows.append([LEAVE])
+        if self.has_content():
+            rows.append([("Удалить черновик", "reset_status")])
+        self.display(body + "\n\nВыберите дальнейшее действие:", rows, photo)
 
     def prompt(self, state, text):
         self.status[0] = state
@@ -288,6 +310,19 @@ class Editor:
             self.status[2 if key == "text" else 4] = value
         self.main()
 
+    def hint(self):
+        state = self.status[0]
+        if state in ("salert_creators sending photo", "alert_creator sending_photo"):
+            instruction = "Сейчас редактор ждёт фото."
+        elif state in ("alert_creator", "salert_creators"):
+            instruction = "Открыт конструктор рассылки."
+        else:
+            instruction = "Редактор рассылки ждёт текст."
+        self.display(
+            f"{instruction} Сообщение не отправлено.\n\nЧтобы задать вопрос СНО, выйдите через /start и отправьте его ещё раз.",
+            [[LEAVE], [("К рассылке", self.back[1])]],
+        )
+
     def input(self, text: str, photo: str | None, uid: str | None):
         state = self.status[0]
         if state in ("salert_creators sending photo", "alert_creator sending_photo") and photo:
@@ -297,7 +332,7 @@ class Editor:
                 self.user["alert_uid"] = uid
             return self.set_content("photo", photo)
         if not text:
-            return
+            return self.hint()
         if state in ("salert_creators writing text", "alert_creator writing_text"):
             return self.set_content("text", escape(text))
         if state == "salert sending time":
@@ -328,3 +363,4 @@ class Editor:
                     return self.prompt(state, "Отправьте ссылку https://")
                 row[url] = text
             return self.button(i)
+        return self.hint()

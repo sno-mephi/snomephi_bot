@@ -71,7 +71,7 @@ def prepare(snapshot: dict[str, str], owner: int) -> Plan:
         if int(row.get("access_level", 0)) >= 1:
             plan.editors.add(uid)
         if uid in plan.editors or row.get("_editor"):
-            post = draft(row)
+            post = draft(row.get("_paused_alert") or row)
             if post and (post.get("text") or post.get("photo")):
                 topics = {TOPIC_NAMES[tag] for tag in post.get("tags", [])}
                 plan.posts.append(publication(post, uid, "draft", topics))

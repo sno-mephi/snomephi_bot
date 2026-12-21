@@ -10,17 +10,17 @@ from pathlib import Path
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
-from aiogram.types import Update
+from aiogram.types import File, Update
 
 from sno.domain import AccessDenied, Unavailable
 from sno.legacy import bridge
 from sno.legacy.alerts import scheduled
-from sno.legacy.interaction import Interaction
+from sno.legacy.interaction import QUESTION_MEDIA, Interaction
 from sno.legacy.migration import Migration
 from sno.legacy.store import Collections, migrated
 from sno.sqlite.database import backup, set_value, setting, transaction
 from sno.telegram.api import NETWORK_ERRORS
-from sno.telegram.content import TooLarge, content, download
+from sno.telegram.content import TooLarge, content, download, download_file
 from sno.telegram.context import denial, queue
 from sno.telegram.limits import TelegramLimitError, validate
 from sno.telegram.updates import Receiver
@@ -193,6 +193,8 @@ class VersionedReceiver(Receiver):
         uid = actor.id
         view = Interaction(store, self.team, self.owner, self.username, uid)
         body = content(update.message) if update.message else None
+        if query and msg.chat.id == uid:
+            body = view.pending_media(query.data or "")
         file = blob = None
         if body:
             try:
@@ -202,22 +204,27 @@ class VersionedReceiver(Receiver):
                     view.say(str(exc))
                     self.acknowledge(update)
                 return
-        attachment = bool(body and view.accepts_attachment(body))
-        if update.message and body and attachment:
+        attachment = bool(body and (query or view.accepts_attachment(body)))
+        if body and attachment:
             file = self.files.find(body["uid"])
             if not file:
                 try:
-                    blob = await download(bot, update.message)
+                    if update.message:
+                        blob = await download(bot, update.message)
+                    else:
+                        kind = next(key for key in QUESTION_MEDIA if key in body)
+                        item = File(file_id=body[kind], file_unique_id=body["uid"])
+                        blob = await download_file(bot, item)
                 except (TooLarge, TelegramBadRequest, TelegramEntityTooLarge):
                     blob = None
         try:
             with store.change():
                 self.remember_owner(actor)
+                if body and blob:
+                    file = self.files.save(body["uid"], blob)
                 if query:
-                    view.callback(query.data or "", msg.chat.id, msg.message_id)
+                    view.callback(query.data or "", msg.chat.id, msg.message_id, file)
                 else:
-                    if body and blob:
-                        file = self.files.save(body["uid"], blob)
                     if attachment and not file:
                         view.say("Не удалось сохранить файл. Пришлите документ до 20 МБ.")
                     else:

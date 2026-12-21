@@ -1618,6 +1618,93 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(migrated(self.db))
         self.assertEqual(self.one("SELECT count(*) FROM people")[0], 3)
 
+    async def test_legacy_inherited_empty_editor_never_swallows_questions(self):
+        store = self.versions().source
+        with store.change():
+            store.users[ADMIN].update(name="Редактор", status=["alert_creator", 100, None, [], None, []])
+        store = self.versions().source
+        photo = {"photo": [{"file_id": "pic", "file_unique_id": "u", "width": 10, "height": 10}]}
+        for value in (photo, "ку", DOC):
+            await self.update(value, ADMIN)
+            self.assertIn("/start", self.screen(ADMIN)["text"])
+            self.assertIn("не отправлено", self.screen(ADMIN)["text"])
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=?", TEAM))
+        self.assertFalse(self.one("SELECT 1 FROM files"))
+        await self.update("/start", ADMIN)
+        self.assertNotIn("status", store.users[ADMIN])
+        self.assertNotIn("_paused_alert", store.users[ADMIN])
+        self.versions()
+        await self.update("ку", ADMIN)
+        await self.flush()
+        cards = [c for c in self.api.calls("sendMessage") if c["chat_id"] == TEAM]
+        self.assertEqual(len(cards), 1)
+        self.assertIn("Пользователь: Редактор", cards[0]["text"])
+        self.assertIn("Текст обращения: ку", cards[0]["text"])
+
+    async def test_legacy_start_preserves_draft_across_restart_and_migration(self):
+        self.versions()
+        await self.register_legacy()
+        await self.update(f"/reg_{STUDENT}", ADMIN)
+        for step in ("/new_salert", ":salert_creators change_text", "Черновик", "/start"):
+            await self.update(step)
+        migration = self.versions()
+        await self.update(":reset_status")
+        await self.update("Отдельный вопрос")
+        await self.update("/new_alert")
+        self.assertIn("Черновик", self.screen()["text"])
+        self.assertIn("по таймеру", self.screen()["text"])
+        await self.update(":salert_creators change_photo")
+        await self.update("не фото")
+        self.assertIn("ждёт фото", self.screen()["text"])
+        await self.update(":leave_editor")
+        self.assertNotIn("status", migration.source.users[STUDENT])
+        await self.update("/migrate", ADMIN)
+        await migration.transfer()
+        self.assertIn("Черновик", self.one("SELECT payload FROM posts WHERE status='draft'")[0])
+        cards = [row[0] for row in self.db.execute("SELECT payload FROM queue WHERE chat=?", (TEAM,))]
+        self.assertEqual(len(cards), 1)
+        self.assertIn("Отдельный вопрос", cards[0])
+        self.assertNotIn("Черновик", cards[0])
+
+    async def test_legacy_media_requires_private_confirmation_once(self):
+        self.versions()
+        await self.register_legacy()
+        image = {"file_id": "pic", "file_unique_id": "u", "width": 10, "height": 10}
+        photo = {"photo": [image], "caption": "Фото"}
+        gif = {
+            "animation": {**image, "file_id": "gif", "file_unique_id": "a", "duration": 3},
+            "document": DOC["document"],
+            "caption": "GIF",
+        }
+        sticker = {
+            "sticker": {
+                **image,
+                "file_id": "st",
+                "file_unique_id": "s",
+                "type": "regular",
+                "is_video": False,
+                "is_animated": False,
+            }
+        }
+        for value in (photo, gif, sticker, photo):
+            await self.update(value)
+        first = self.seq - 3
+        self.versions()
+        await self.update(f":media:send:{first}", ADMIN)
+        await self.update(f":media:cancel:{first + 3}")
+        await self.update(f":media:send:{first + 3}")
+        self.assertFalse(self.one("SELECT 1 FROM cases"))
+        self.assertFalse(self.one("SELECT 1 FROM files"))
+        for i in range(first, first + 3):
+            await self.update(f":media:send:{i}")
+            await self.update(f":media:send:{i}")
+        await self.flush()
+        self.assertEqual(self.one("SELECT count(*) FROM entries WHERE file IS NOT NULL")[0], 3)
+        for method in ("sendPhoto", "sendAnimation", "sendSticker"):
+            self.assertEqual([x["chat_id"] for x in self.api.calls(method)], [TEAM])
+        self.assertIn("Фото", self.api.calls("sendPhoto")[0]["caption"])
+        self.assertIn("GIF", self.api.calls("sendAnimation")[0]["caption"])
+
     async def test_legacy_questions_documents_and_replies_survive_migration(self):
         await self.ticket_with_history(2)
         migration = self.versions()

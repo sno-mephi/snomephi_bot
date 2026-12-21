@@ -28,7 +28,10 @@ HELP = """Это коммуникационный бот Студенческо�
 /help — вызов этой справки
 Выбрать мероприятия, напоминания о которых вы хотели бы получать, можно в меню "Настройка рассылки"
 
-Все текстовые сообщения и файлы видны модераторам."""
+Текст и документы сразу уходят в СНО. Для фото, GIF и стикеров нажмите «Отправить».
+Чтобы выйти из конструктора рассылки, используйте /start."""
+QUESTION_MEDIA = {"photo", "animation", "sticker"}
+PENDING_LIMIT = 10
 DESCRIPTIONS = {
     "clubs": "Занятия студенческих кружков и клубов",
     "conference": "Конференции, постерные сессии",
@@ -108,6 +111,7 @@ class Interaction:
             self.store.users[target].pop("access_level", None)
             self.store.users[target].pop("_editor", None)
             self.store.users[target].pop("status", None)
+            self.store.users[target].pop("_paused_alert", None)
         self.say("Администратор успешно удален из системы!")
 
     def say(self, text, *rows):
@@ -177,9 +181,13 @@ class Interaction:
         if text:
             heading += f"\nТекст обращения: {text}"
         heading += f"\n\nВремя обращения: {when}"
-        doc = "document" in body
-        card = {"document": body["document"], "caption": heading} if doc else heading
-        if len(heading) > (1024 if doc else 4096):
+        if "text" in body and len(heading) <= 4096:
+            card = heading
+        elif "caption" in body and len(heading) <= 1024:
+            card = {**body, "caption": heading, "caption_entities": []}
+        else:
+            card = None
+        if card is None:
             queue(
                 self.outbox,
                 self.team,
@@ -190,11 +198,7 @@ class Interaction:
             queue(self.outbox, self.team, body, ticket=number)
         else:
             queue(self.outbox, self.team, card, self.card(self.uid, number), ticket=number)
-        self.say(
-            "Ваш вопрос отправлен и получен. Ожидайте ответа!"
-            if doc
-            else "Ваш вопрос отправлен, ожидайте ответа."
-        )
+        self.say(f"Вопрос №{number} принят. Ожидайте ответа.")
 
     def contact(self, target, number):
         user = self.store.users.get(target)
@@ -273,15 +277,57 @@ class Interaction:
         self.reset()
         self.say("Сообщение отправлено!")
 
+    def editing(self):
+        return self.editor and draft(self.user) is not None
+
     def accepts_attachment(self, body: dict) -> bool:
-        if "document" in body:
-            return bool(self.user.get("name") or self.editor)
         state = (self.user.get("status") or [""])[0]
-        return (
-            "photo" in body
-            and self.editor
-            and state in ("alert_creator sending_photo", "salert_creators sending photo")
+        if self.editing():
+            return "photo" in body and state in (
+                "alert_creator sending_photo",
+                "salert_creators sending photo",
+            )
+        if state == "writing_to":
+            return self.moderator and "document" in body
+        return bool(self.user.get("name") and "document" in body)
+
+    def offer_media(self, body, message_id):
+        # Keep a bounded set of file references. Download only after confirmation.
+        pending = self.user.setdefault("_question_media", {})
+        pending[str(message_id)] = body
+        if len(pending) > PENDING_LIMIT:
+            del pending[min(pending, key=int)]
+        queue(
+            self.outbox,
+            self.uid,
+            "Отправить это вложение в СНО?",
+            [[("Отправить", f"media:send:{message_id}"), ("Отмена", f"media:cancel:{message_id}")]],
+            reply=message_id,
         )
+
+    def pending_media(self, data):
+        if not data.startswith("media:send:") or not self.user.get("name") or self.user.get("_resume"):
+            return None
+        if self.editing() or (self.user.get("status") or [""])[0] == "writing_to":
+            return None
+        return self.user.get("_question_media", {}).get(data.removeprefix("media:send:"))
+
+    def confirm_media(self, data, source, file):
+        pending = self.user.get("_question_media", {})
+        key = data.rsplit(":", 1)[-1]
+        if key not in pending:
+            return self.say("Эта кнопка устарела. Пришлите вложение ещё раз.")
+        if data.startswith("media:send:"):
+            body = self.pending_media(data)
+            if not body:
+                return self.say("Вложение не отправлено. Откройте /start и пришлите его ещё раз.")
+            if not file:
+                return self.say("Не удалось сохранить вложение. Пришлите файл до 20 МБ.")
+            self.question(body, file)
+        del pending[key]
+        if not pending:
+            self.user.pop("_question_media")
+        self.outbox.enqueue(self.uid, "deleteMessage", {"message_id": source})
 
     def message(self, body, file, message_id):
         text = body.get("text", "")
@@ -290,13 +336,19 @@ class Interaction:
         if cmd == "/rollback":
             return self.say("Сейчас работает старая версия. Откройте /start.")
         if cmd == "/start":
+            self.user.pop("_question_media", None)
             if self.user.pop("_resume", False):
                 return self.home(
                     "Включена старая версия. Следующие сообщения и документы сразу попадут в беседу СНО."
                 )
+            notice = Editor(self.store, self.uid).leave() if self.editing() else ""
             if self.moderator and (match := re.fullmatch(r"(\d{1,15})(?:_(\d{1,15}))?", args)):
                 return self.contact(int(match[1]), int(match[2]) if match[2] else None)
             if "name" in self.user:
+                if notice:
+                    return self.home(
+                        notice + "\n\nТеперь отправьте вопрос ещё раз. Текст и документы сразу попадут в СНО."
+                    )
                 return self.home("Вы уже зарегистрированы")
             self.store.ensure(self.uid)
             return self.say("Приветствуем! Введите ФИО для прохождения регистрации.")
@@ -347,14 +399,12 @@ class Interaction:
         if text.strip().startswith("/") and self.store.returning:
             return self.say("Команда недоступна. Откройте /start.")
         status = self.user.get("status")
-        if self.editor and status and draft(self.user) is not None:
-            return Editor(self.store, self.uid).input(text, body.get("photo"), body.get("uid"))
-        if not text and "document" not in body:
-            return self.say(
-                "Забыли предупредить: бот поддерживает отправку только текстовых сообщений или вложений в виде файлов. "
-            )
+        if self.editing():
+            return Editor(self.store, self.uid, message_id).input(text, body.get("photo"), body.get("uid"))
         if status and status[0] == "writing_to":
             if self.moderator:
+                if not text and "document" not in body:
+                    return self.say("Для ответа участнику отправьте текст или документ.", [CANCEL])
                 return self.preview(body, file)
             self.reset()
             return self.say("Ответ не отправлен. Проверьте права через администратора.")
@@ -369,9 +419,13 @@ class Interaction:
                 [("Все верно", "reg_successful")],
                 [("Изменить", "change_name")],
             )
+        if "live_photo" not in body and QUESTION_MEDIA.intersection(body):
+            return self.offer_media(body, message_id)
+        if not text and "document" not in body:
+            return self.say("Пришлите текст, документ, фото, GIF или стикер.")
         self.question(body, file)
 
-    def callback(self, data, chat, source):
+    def callback(self, data, chat, source, file=None):
         if chat == self.team:
             if self.moderator and (m := re.fullmatch(r"question_answered\?uid=(\d{1,15})", data)):
                 ticket = self.outbox.ticket_for_reply(self.team, source)
@@ -379,6 +433,8 @@ class Interaction:
             return
         if not self.user or self.user.get("_resume"):
             raise Unavailable
+        if re.fullmatch(r"media:(send|cancel):\d+", data):
+            return self.confirm_media(data, source, file)
         if (
             self.store.returning
             and data in ("reg_successful", "change_name")
@@ -408,4 +464,7 @@ class Interaction:
                 status[2] = None
                 self.say("Отправьте новый текст сообщения.", [CANCEL])
         elif self.editor and status and draft(self.user) is not None:
+            if data == "leave_editor":
+                self.outbox.enqueue(chat, "deleteMessage", {"message_id": source})
+                return self.message({"text": "/start"}, None, source)
             Editor(self.store, self.uid).action(data)
