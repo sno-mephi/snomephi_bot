@@ -29,9 +29,9 @@ class History:
     ticket: Ticket
 
     @classmethod
-    def open(cls, store: HistoryStore, number: int, *, reader: int, team: int):
+    def open(cls, store: HistoryStore, number: int, *, reader: int, moderator: bool = False):
         ticket = store.get(number)
-        if reader != team:
+        if not moderator:
             ticket.require_owner(reader)
         if ticket.status == "draft":
             raise Unavailable

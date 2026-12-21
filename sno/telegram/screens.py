@@ -85,12 +85,3 @@ async def show(bot: Bot, outbox: Outbox, chat: int, request: dict) -> int:
     if message and result.message_id != message:
         await retire(bot, chat, message)
     return result.message_id
-
-
-async def show_history(bot: Bot, outbox: Outbox, chat: int, ticket: int, body: dict) -> int:
-    # Only a successfully sent history panel may be edited, never the source card.
-    message = outbox.history_message(chat, ticket)
-    if message and (edited := await edit(bot, chat, message, body)):
-        return edited
-    result = await bot.send_message(chat_id=chat, disable_notification=True, **body)
-    return result.message_id

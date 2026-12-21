@@ -1,9 +1,19 @@
 """Telegram controls for one ticket's history."""
 
+from sno.application.access import Access, Role
 from sno.application.history import History, Page
 from sno.domain import Ticket, Unavailable
 from sno.presentation import filename, short, summary
-from sno.telegram.context import Context, message_body
+from sno.sqlite.roles import Directory
+from sno.sqlite.tickets import Tickets
+from sno.telegram.context import HOME, Context, message_body
+
+
+def for_delivery(directory: Directory, reader: int, number: int) -> History:
+    if reader <= 0:
+        raise Unavailable
+    moderator = Access(directory.member(reader).roles).allows(Role.MODERATOR)
+    return History.open(Tickets(directory.db), number, reader=reader, moderator=moderator)
 
 
 def controls(num: int, page: Page):
@@ -22,10 +32,7 @@ def controls(num: int, page: Page):
 
 
 def display(ctx: Context, num: int, body, rows):
-    if ctx.private:
-        ctx.say(body, *rows)
-    else:
-        ctx.outbox.history(ctx.chat, num, message_body(body, rows))
+    ctx.outbox.show(ctx.chat, message_body(body, rows), ctx.after, ctx.source, history=num)
 
 
 def show_page(ctx: Context, case: Ticket, page: Page):
@@ -46,12 +53,11 @@ def show_page(ctx: Context, case: Ticket, page: Page):
             rows.append([(f"{index}. {label}", f"entry:{num}:{item.id}")])
     if page.total > 1:
         rows.append(controls(num, page))
-    label = "📥 Скачать историю · HTML" if ctx.private else "📥 Отправить HTML в группу"
-    rows.append([(label, f"export:{num}")])
-    if ctx.private:
+    rows.append([("📥 Скачать историю · HTML", f"export:{num}")])
+    if case.person == ctx.user:
         rows.append([(f"‹ К обращению №{num}", f"case:{num}")])
-    elif case.status != "closed":
-        rows.append([("💬 Ответить", f"talk:{num}")])
+    else:
+        rows.append(HOME)
     display(ctx, num, "\n\n".join(lines), rows)
 
 
@@ -61,9 +67,16 @@ def navigate(ctx: Context, action: str, number: int, extra: int):
             raise Unavailable
         item = ctx.student.draft(number).part(extra)
         return ctx.say(item.payload, [("‹ Назад", f"preview:{number}")])
-    if not ctx.private and ctx.chat != ctx.team:
+    if ctx.chat == ctx.team:
+        ctx.access.require(Role.MODERATOR)
+        History.open(ctx.staff.store, number, reader=ctx.user, moderator=True)
+        ctx.redirect = f"https://t.me/{ctx.username}?start=history_{number}"
+        return
+    if not ctx.private:
         raise Unavailable
-    history = History.open(ctx.staff.store, number, reader=ctx.chat, team=ctx.team)
+    history = History.open(
+        ctx.staff.store, number, reader=ctx.user, moderator=ctx.access.allows(Role.MODERATOR)
+    )
     if action == "entry":
         item, page = history.detail(extra)
         return display(ctx, number, item.payload, [[("‹ Назад", f"page:{number}:{page}")]])
@@ -72,6 +85,6 @@ def navigate(ctx: Context, action: str, number: int, extra: int):
         if not through:
             raise Unavailable
         ctx.outbox.export(ctx.chat, number, through)
-        return ctx.notice("Готовлю HTML с текстом и описаниями вложений для этого чата")
+        return ctx.notice("Готовлю HTML с текстом и описаниями вложений")
     page = history.page(extra) if action == "page" else history.page(before=extra)
     show_page(ctx, history.ticket, page)

@@ -161,7 +161,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
     async def flush(self):
         for job in self.db.execute("SELECT * FROM queue WHERE status='ready' ORDER BY id").fetchall():
-            await deliver(self.db, self.api, job, TEAM)
+            await deliver(self.db, self.api, job, TEAM, owner=self.receiver.owner)
 
     async def test_poll_accepts_batch_before_validation_and_quarantines_only_bad_message(self):
         worker = Incoming(self.receiver)
@@ -1384,52 +1384,54 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update(":page:1:99999999999999")
         self.assertIn("недоступно", self.api.calls("answerCallbackQuery")[-1]["text"])
 
-    async def test_history_group_edits_only_its_panel_and_handles_missing(self):
+    async def test_group_history_opens_in_private_for_each_moderator(self):
         await self.ticket_with_history(25)
-        outbox = Outbox(self.db)
-        card = outbox.card(TEAM, 1)
-        await self.update(":thread:1", ADMIN, TEAM, source=card)
+        await self.grant(33, Role.MODERATOR)
         await self.flush()
-        panel = outbox.history_message(TEAM, 1)
-        self.assertNotEqual(card, panel)
-        self.assertEqual(outbox.ticket_for_reply(TEAM, panel), 1)
-        await self.update(":page:1:1", ADMIN, TEAM, source=panel)
-        await self.update(":page:1:2", ADMIN, TEAM, source=panel)
+        self.api.sent.clear()
+        card = Outbox(self.db).card(TEAM, 1)
+        for action in (":thread:1", ":page:1:2", ":entry:1:13", ":export:1"):
+            await self.update(action, ADMIN, TEAM, source=card)
+            self.assertEqual(
+                self.api.calls("answerCallbackQuery")[-1]["url"], "https://t.me/demo?start=history_1"
+            )
+        await self.update("/start history_1", ADMIN)
+        await self.update(self.button("page:1:2", ADMIN), ADMIN)
+        await self.update("/start history_1", 33)
+        self.assertIn("2/3", str(self.screen(ADMIN)))
+        self.assertIn("3/3", str(self.screen(33)))
         await self.flush()
-        await self.update(":entry:1:13", ADMIN, TEAM, source=panel)
+        await self.update(self.button("entry:1:13", ADMIN), ADMIN)
         await self.flush()
-        edits = self.api.calls("editMessageText")
-        self.assertEqual([e["message_id"] for e in edits], [panel, panel])
-        self.assertIn("№11 ", edits[0]["text"])
-        self.assertIn("page:1:2", str(edits[1]["reply_markup"]))
-        self.assertEqual(len(self.api.calls("sendMessage")), 1)
-        self.assertFalse(self.api.calls("deleteMessage"))
+        await self.update(self.button("page:1:2", ADMIN), ADMIN)
+        await self.flush()
+        self.assertTrue(self.api.calls("editMessageText"))
+        self.assertTrue(all(message.get("chat_id") != TEAM for _, message in self.api.sent))
+        self.assertEqual(Outbox(self.db).card(TEAM, 1), card)
 
-        async def missing(**kwargs):
-            raise TelegramBadRequest(SendMessage(chat_id=TEAM, text="x"), "message to edit not found")
-
-        self.api.edit_message_text = missing
-        await self.update(":page:1:2", ADMIN, TEAM, source=panel)
-        await self.flush()
-        self.assertNotEqual(outbox.history_message(TEAM, 1), panel)
-        self.assertEqual(outbox.card(TEAM, 1), card)
-        self.assertEqual(len(self.api.calls("sendMessage")), 2)
-
-    async def test_history_attachment_back_and_group_failure_is_local(self):
+    async def test_history_attachment_and_delivery_failure_stay_private(self):
         await self.update(DOC)
         await self.update(self.button("send:"))
         self.append_entries(2, 13)
         await self.flush()
-        await self.update(":page:1:1")
-        await self.update(self.button("entry:"))
-        self.assertEqual(self.screen()["document"], "file1")
-        await self.update(self.button("page:"))
-        self.assertIn("1/2", str(self.screen()))
+        await self.update("/start history_1", ADMIN)
+        await self.update(":page:1:1", ADMIN)
+        await self.update(self.button("entry:", ADMIN), ADMIN)
+        self.assertEqual(self.screen(ADMIN)["document"], "file1")
+        await self.update(self.button("page:", ADMIN), ADMIN)
+        self.assertIn("1/2", str(self.screen(ADMIN)))
         await self.flush()
-        await self.update(":entry:1:1", ADMIN, TEAM)
-        self.api.failure = TelegramBadRequest(SendMessage(chat_id=TEAM, text="x"), "file unavailable")
+        await self.update(":entry:1:1", ADMIN)
+        self.api.failure = TelegramBadRequest(SendMessage(chat_id=ADMIN, text="x"), "file unavailable")
         await self.flush()
-        self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='ready' AND chat=?", STUDENT))
+        self.assertFalse(
+            self.one("SELECT 1 FROM queue WHERE status='ready' AND chat IN (?,?)", STUDENT, TEAM)
+        )
+        self.assertTrue(
+            self.one(
+                "SELECT 1 FROM queue WHERE payload LIKE '%Не удалось показать историю%' AND chat=?", ADMIN
+            )
+        )
         self.assertFalse(Outbox(self.db).failed(1, TEAM))
 
     async def test_history_export_escapes_text_private_data_and_excludes_drafts(self):
@@ -1468,22 +1470,50 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertIn(value, html)
         for value in ("SECRET-", "<script", "<i>Имя", "file1", "uid1", "pdf fixture", "№16 "):
             self.assertNotIn(value, html)
-        await self.update(":export:1", ADMIN, TEAM)
+        await self.update("/start history_1", ADMIN)
+        await self.update(self.button("export:", ADMIN), ADMIN)
         await self.flush()
-        self.assertEqual(self.api.documents[1][0], TEAM)
+        self.assertEqual(self.api.documents[1][0], ADMIN)
 
     async def test_history_callbacks_enforce_access_and_draft_visibility(self):
         await self.ticket_with_history(2)
         await self.update(":write:1")
         await self.update("Не отправлено")
         await self.flush()
+        await self.update("/start history_1", 33)
+        self.assertIn("Недостаточно прав", self.screen(33)["text"])
         last = self.one("SELECT max(id) FROM queue")[0]
         for action in (":page:1:1", ":entry:1:2", ":export:1", ":thread:1"):
             await self.update(action, 33)
             await self.update(action, ADMIN, -987)
-        await self.update(":entry:1:3", ADMIN, TEAM)
+        await self.update(":entry:1:3", ADMIN)
         await self.update(":part:1:3", ADMIN, TEAM)
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE id>?", last))
+
+    async def test_queued_history_respects_revocation_and_skips_old_group_jobs(self):
+        await self.ticket_with_history(2)
+        await self.grant(33, Role.MODERATOR)
+        await self.update("/start history_1", 33)
+        await self.update(":export:1", 33)
+        await self.revoke(33)
+        outbox = Outbox(self.db)
+        outbox.enqueue(TEAM, "history", {"text": "Переписка"}, ticket=1)
+        outbox.enqueue(TEAM, "attachment", {"document": "file1"}, ticket=1)
+        outbox.export(TEAM, 1, 2)
+        await self.flush()
+        self.assertFalse(self.api.documents)
+        self.assertFalse(any(message.get("chat_id") == TEAM for _, message in self.api.sent))
+        to_former_moderator = [
+            message["text"] for message in self.api.calls("sendMessage") if message["chat_id"] == 33
+        ]
+        self.assertEqual(to_former_moderator, ["Ваши права в СНО изменились. Сейчас · Пользователь."])
+        self.assertEqual(
+            self.one("SELECT count(*) FROM queue WHERE chat IN (?,?) AND status='skipped'", 33, TEAM)[0], 5
+        )
+        await self.update(":page:1:1", 33)
+        self.assert_denied()
+        await self.update("/start history_1")
+        self.assertIn("Первый вопрос", self.screen()["text"])
 
     async def test_export_resumable_parts(self):
         await self.ticket_with_history(3)

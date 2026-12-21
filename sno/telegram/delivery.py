@@ -19,12 +19,14 @@ from sno.legacy.store import migrated
 from sno.sqlite.database import setting, transaction
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.publications import Publications
+from sno.sqlite.roles import Directory
 from sno.sqlite.tickets import Tickets
-from sno.telegram.api import METHODS, NETWORK_ERRORS, render
+from sno.telegram.api import METHODS, NETWORK_ERRORS
 from sno.telegram.context import publish_due, queue
 from sno.telegram.exports import send_export
+from sno.telegram.history import for_delivery
 from sno.telegram.limits import TelegramLimitError, Traffic
-from sno.telegram.screens import show, show_history
+from sno.telegram.screens import show
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,7 @@ def now():
     return int(time.time())
 
 
-def rejected(db, job, team, error):
+def rejected(db, job, team, error, *, history=None):
     retry = error.retry_after if isinstance(error, TelegramRetryAfter) else 0
     temporary = isinstance(error, (TelegramNetworkError, TelegramServerError, OSError, ClientError))
     again = retry or (temporary and job["attempts"] < 10)
@@ -44,11 +46,9 @@ def rejected(db, job, team, error):
     outbox = Outbox(db)
     with transaction(db):
         outbox.reject(job, status, now() + delay, code)
-        if not again and job["method"] in ("history", "attachment", "export"):
+        if not again and history is not None:
             if code != 403:
-                queue(
-                    outbox, job["chat"], f"Не удалось показать историю №{job['ticket']}. Попробуйте ещё раз."
-                )
+                queue(outbox, job["chat"], f"Не удалось показать историю №{history}. Попробуйте ещё раз.")
         elif not again and job["ticket"]:
             ticket = Tickets(db).get(job["ticket"])
             dest = ticket.person if job["chat"] == team else team
@@ -74,42 +74,46 @@ async def record_delivery(save, *args):
             delay = min(delay * 2, 5)
 
 
-async def deliver(db, bot: Bot, job, team):
+async def deliver(db, bot: Bot, job, team, *, owner: int = 0):
     chat = job["chat"]
     outbox = Outbox(db)
     if job["post"] and not outbox.subscribed(job["post"], chat):
         outbox.skip(job["id"])
         return
+    method = job["method"]
+    if method in ("history", "attachment"):
+        # A previous build may have left group history in the delivery queue.
+        outbox.skip(job["id"])
+        return
+    history = None
     try:
         params = json.loads(job["payload"])
-        if job["method"] == "screen":
+        if method == "screen":
+            history = params.get("history")
+            if history is not None:
+                for_delivery(Directory(db, owner), chat, history)
             message_id = await show(bot, outbox, chat, params)
-        elif job["method"] == "export":
+        elif method == "export":
+            history = job["ticket"]
             try:
-                message_id, resume = await send_export(db, bot, chat, team, job["ticket"], params)
-            except (AccessDenied, Unavailable):
-                outbox.skip(job["id"])
-                return
+                message_id, resume = await send_export(Directory(db, owner), bot, chat, history, params)
             except ValueError as exc:
-                rejected(db, job, team, exc)
+                rejected(db, job, team, exc, history=history)
                 return
             if resume is not None:
                 await record_delivery(outbox.continue_export, job["id"], params, resume)
                 return
-        elif job["method"] == "history":
-            message_id = await show_history(bot, outbox, chat, job["ticket"], params)
-        elif job["method"] == "attachment":
-            method, body = render(params)
-            result = await bot(METHODS[method](chat_id=chat, disable_notification=True, **body))
-            message_id = result.message_id
         else:
-            result = await bot(METHODS[job["method"]](chat_id=chat, **params))
+            result = await bot(METHODS[method](chat_id=chat, **params))
             message_id = params.get("message_id") if isinstance(result, bool) else result.message_id
+    except (AccessDenied, Unavailable):
+        outbox.skip(job["id"])
+        return
     except NETWORK_ERRORS as exc:
         if isinstance(exc, TelegramBadRequest) and "message is not modified" in exc.message.lower():
             await record_delivery(outbox.complete, job["id"], params.get("message_id"))
             return
-        rejected(db, job, team, exc)
+        rejected(db, job, team, exc, history=history)
         return
     except sqlite3.Error:
         raise
@@ -159,7 +163,7 @@ async def scheduler(db, stop: asyncio.Event, *, gate: asyncio.Event | None = Non
         await asyncio.sleep(1)
 
 
-async def sender(db, bot: Bot, team: int, traffic: Traffic, stop: asyncio.Event):
+async def sender(db, bot: Bot, team: int, traffic: Traffic, stop: asyncio.Event, *, owner: int = 0):
     outbox = Outbox(db)
     while not stop.is_set():
         try:
@@ -171,7 +175,7 @@ async def sender(db, bot: Bot, team: int, traffic: Traffic, stop: asyncio.Event)
             if job is None:
                 await asyncio.sleep(0.1)
                 continue
-            await deliver(db, bot, job, team)
+            await deliver(db, bot, job, team, owner=owner)
             await asyncio.sleep(0)
         except (sqlite3.Error, OSError, ValueError) as exc:
             logger.error("sender: %s", type(exc).__name__)

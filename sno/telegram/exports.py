@@ -6,24 +6,26 @@ from contextlib import closing
 from aiogram import Bot
 from aiogram.types import BufferedInputFile
 
-from sno.application.history import History
+from sno.domain import Ticket
 from sno.export.history import Document, document
 from sno.sqlite.database import connect
+from sno.sqlite.roles import Directory
 from sno.sqlite.tickets import Tickets
+from sno.telegram.history import for_delivery
 
 
-def prepare(path: str, chat: int, team: int, number: int, after: int, through: int, part: int) -> Document:
+def prepare(path: str, ticket: Ticket, after: int, through: int, part: int) -> Document:
     with closing(connect(path)) as db:
-        tickets = Tickets(db)
-        history = History.open(tickets, number, reader=chat, team=team)
-        return document(history.ticket, tickets.stream(number, after, through), part)
+        return document(ticket, Tickets(db).stream(ticket.id, after, through), part)
 
 
 async def send_export(
-    db, bot: Bot, chat: int, team: int, ticket: int, params: dict
+    directory: Directory, bot: Bot, chat: int, ticket: int, params: dict
 ) -> tuple[int, int | None]:
-    path = db.execute("PRAGMA database_list").fetchone()["file"]
-    result = await asyncio.to_thread(prepare, path, chat, team, ticket, **params)
+    history = for_delivery(directory, chat, ticket)
+    path = directory.db.execute("PRAGMA database_list").fetchone()["file"]
+    result = await asyncio.to_thread(prepare, path, history.ticket, **params)
+    for_delivery(directory, chat, ticket)
     message = await bot.send_document(
         chat_id=chat,
         document=BufferedInputFile(result.data, filename=result.filename),

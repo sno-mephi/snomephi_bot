@@ -181,9 +181,11 @@ class Receiver:
         except NETWORK_ERRORS as exc:
             logger.warning("Callback acknowledgement failed: %s", type(exc).__name__)
             if ctx.redirect:
+                argument = ctx.redirect.partition("?start=")[2]
+                command = f"/start {argument}" if argument.startswith("history_") else "/chat"
                 with contextlib.suppress(*NETWORK_ERRORS):
                     await bot.answer_callback_query(
-                        query.id, text="Откройте личный чат с ботом и отправьте /chat."
+                        query.id, text=f"Откройте личный чат с ботом и отправьте {command}."
                     )
 
     async def on_message(self, message: Message, event_update: Update, bot: Bot):

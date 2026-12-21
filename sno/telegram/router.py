@@ -155,6 +155,8 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
     if command == "/start" and (match := re.fullmatch(r"/start(?:@\w+)? talk_([0-9]{1,14})", text)):
         ctx.access.require(Role.MODERATOR)
         return dialogs.chat(ctx, int(match[1]))
+    if command == "/start" and (match := re.fullmatch(r"/start(?:@\w+)? history_([0-9]{1,16})", text)):
+        return callback(ctx, f"thread:{match[1]}")
     if command == "/start" and (match := re.fullmatch(r"/start(?:@\w+)? (\d{1,15})_(\d{1,15})", text)):
         ctx.access.require(Role.MODERATOR)
         target, number = map(int, match.groups())

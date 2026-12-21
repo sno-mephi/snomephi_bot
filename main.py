@@ -125,7 +125,7 @@ async def run(bot: Bot, directory: Path, team: int, admins: set[int], owner: int
             group.create_task(supervise(stop, receiver.transitions))
             group.create_task(supervise(stop, receiver.timers))
             group.create_task(supervise(stop, menus.run, bot))
-            group.create_task(supervise(stop, sender, db, bot, team, traffic))
+            group.create_task(supervise(stop, sender, db, bot, team, traffic, owner=owner))
             group.create_task(supervise(stop, scheduler, db, gate=receiver.open))
             group.create_task(supervise(stop, snapshots, db, directory, receiver))
             poller = group.create_task(supervise(stop, incoming.poll, bot))
