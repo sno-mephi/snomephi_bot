@@ -1,0 +1,44 @@
+name: Production bot
+run-name: Deploy main · ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sno-production-main
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/checks.yml
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.repository == 'sno-mephi/snomephi_bot'
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Deploy tested revision and wait for fresh Telegram polling
+        env:
+          HOST: ${{ secrets.PROD_SSH_HOST }}
+          KEY: ${{ secrets.PROD_SSH_KEY }}
+          PIN: ${{ secrets.PROD_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/identity"
+          printf '%s\n' "$PIN" > "$RUNNER_TEMP/known_hosts"
+          unset KEY PIN
+          printf '%s\n' "$GITHUB_SHA" | ssh -T -F /dev/null \
+            -i "$RUNNER_TEMP/identity" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o HostKeyAlias=sno-prod-host \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=5 \
+            "sno-prod-deploy@$HOST"
+          echo "Deployed main at \`$GITHUB_SHA\` to sno-prod" >> "$GITHUB_STEP_SUMMARY"

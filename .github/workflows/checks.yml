@@ -1,0 +1,42 @@
+name: Bot checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.20"
+          enable-cache: true
+      - name: Check locked environment, lint and deployment logic
+        run: |
+          uv sync --locked
+          uv run --locked ruff check .
+          uv run --locked ty check main.py sno ops
+          uv run --locked python -m unittest -q ops.test_deploy
+      - name: Build and test without Telegram access
+        run: |
+          docker build --tag sno-test:ci .
+          docker run --rm --network none --read-only --user 10001:10001 sno-test:ci \
+            python -B -c "import main; from sno.telegram.screens import ROLE_IMAGE; ROLE_IMAGE.read_bytes()"
+          # Exercise SQLite spill files with the same writable path as the service.
+          docker run --rm -i --network none --read-only --user 10001:10001 \
+            --tmpfs /data:uid=10001,gid=10001,mode=0700 sno-test:ci python -B - <<'PY'
+          from sno.sqlite.database import connect
+          db = connect("/data/test.sqlite")
+          db.execute("PRAGMA temp.cache_size=8")
+          db.execute("CREATE TEMP TABLE spill AS SELECT zeroblob(1048576)")
+          PY
+          docker run --rm --network none --read-only --tmpfs /tmp \
+            --mount "type=bind,src=$PWD/test_bot.py,dst=/app/test_bot.py,readonly" \
+            sno-test:ci python -B -m unittest -q test_bot
