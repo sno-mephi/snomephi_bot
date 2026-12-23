@@ -1621,6 +1621,18 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(self.api.documents)
 
+    async def test_audit_preserves_anonymous_author_when_they_end_the_dialog(self):
+        await self.update("/start")
+        await self.update(":hidename")
+        await self.open_chat()
+        await self.update(":export:1")
+        await self.update(":end:1")
+        await self.update(":finish:1")
+        self.assertEqual(tuple(self.one("SELECT alias,status FROM cases")), ("", "closed"))
+        row = self.one("SELECT actor,detail FROM audit_events WHERE action='ticket_close' AND target=1")
+        self.assertEqual(tuple(row), (None, "Автор обращения"))
+        self.assertFalse(self.one("SELECT 1 FROM audit_events WHERE actor=? AND target=1", STUDENT))
+
     async def test_history_callbacks_enforce_access_and_draft_visibility(self):
         await self.ticket_with_history(2)
         await self.update(":write:1")

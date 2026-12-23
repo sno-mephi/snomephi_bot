@@ -430,9 +430,14 @@ class Reports:
 
     def audit(self):
         rows = self.query(
-            """WITH events AS (
-                   SELECT id,occurred,actor,action,target,outcome,detail FROM audit_events
-                   WHERE occurred>=? AND occurred<? AND action NOT IN ('subscribe','unsubscribe')
+            """WITH events(id,occurred,actor,action,target,outcome,detail) AS (
+                   SELECT a.id,a.occurred,CASE WHEN c.person=a.actor THEN NULL ELSE a.actor END,
+                          a.action,a.target,a.outcome,
+                          CASE WHEN c.person=a.actor THEN 'Автор обращения' ELSE a.detail END
+                   FROM audit_events a LEFT JOIN cases c
+                     ON a.target=c.id AND a.action IN ('ticket_close','history_export')
+                   WHERE a.occurred>=? AND a.occurred<? AND a.action NOT IN ('subscribe','unsubscribe')
+                     AND NOT (a.action='history_export' AND c.person IS a.actor)
                    UNION ALL
                    SELECT id,created,actor,'role_change',person,'ok',printf('%d → %d',previous,current)
                    FROM role_changes WHERE created>=? AND created<?
@@ -455,7 +460,12 @@ class Reports:
                     (
                         stamp(at),
                         str(actor) if actor is not None else "",
-                        label or ("Система" if actor is None else ""),
+                        label
+                        or (
+                            ("Автор обращения" if detail == "Автор обращения" else "Система")
+                            if actor is None
+                            else ""
+                        ),
                         ACTIONS.get(action, action),
                         str(target) if target is not None else "",
                         OUTCOMES.get(outcome, outcome),

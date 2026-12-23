@@ -90,7 +90,8 @@ def navigate(ctx: Context, action: str, number: int, extra: int):
         if not through:
             raise Unavailable
         ctx.outbox.export(ctx.chat, number, through)
-        ctx.audit("history_export", number)
+        if ctx.user != history.ticket.person:
+            ctx.audit("history_export", number)
         return ctx.notice("Готовлю HTML с текстом и описаниями вложений")
     page = history.page(extra) if action == "page" else history.page(before=extra)
     if action == "thread" and ctx.user != history.ticket.person:

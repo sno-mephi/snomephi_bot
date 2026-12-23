@@ -212,7 +212,10 @@ def confirm_end(ctx: Context, number: int):
 
 def finish(ctx: Context, number: int):
     dialog = ctx.conversations.finish(number)
-    ctx.audit("ticket_close", number)
+    if ctx.user == dialog.student:
+        record(ctx.people.db, ctx.now, None, "ticket_close", number, detail="Автор обращения")
+    else:
+        ctx.audit("ticket_close", number)
     update_card(ctx, number, closed=True)
     ended(ctx, dialog, ctx.user)
     ctx.state_to()
