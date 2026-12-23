@@ -1,6 +1,7 @@
 """Report periods, permissions and the data shared by all three export formats."""
 
 import datetime as dt
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
@@ -72,9 +73,10 @@ class Period:
     @classmethod
     def parse(cls, text: str, now: int):
         try:
-            first, last = (dt.datetime.strptime(value, "%d.%m.%Y").date() for value in text.split())
+            values = re.split(r"\s*[-–—]\s*|\s+", text.strip())
+            first, last = (dt.datetime.strptime(value, "%d.%m.%Y").date() for value in values)
         except ValueError:
-            raise ReportLimit("Введите две даты через пробел в формате ДД.ММ.ГГГГ ДД.ММ.ГГГГ.") from None
+            raise ReportLimit("Проверьте даты и попробуйте ещё раз.") from None
         return cls(first, last).validate(now)
 
     @property

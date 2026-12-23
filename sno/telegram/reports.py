@@ -8,6 +8,7 @@ from pathlib import Path
 
 from aiogram import Bot
 from aiogram.types import BufferedInputFile
+from aiogram.utils.formatting import Bold, Code
 
 from sno.application.access import Access, Role
 from sno.application.reporting import SECTIONS, Period, ReportLimit, Section
@@ -15,47 +16,70 @@ from sno.domain import AccessDenied, Unavailable
 from sno.export.report import Format, document
 from sno.sqlite.reports import load_report
 from sno.sqlite.roles import Directory
-from sno.telegram.context import HOME, Context
+from sno.telegram.context import Context
+from sno.telegram.formatting import formatted
 
-ACTIONS = {"stats", "report", "reportdate", "reportfile", "reportquick"}
+ACTIONS = {"stats", "report", "reportsections", "reportdate", "reportfile", "reportquick"}
 FORMATS = {Format.HTML: "HTML", Format.XLSX: "Excel", Format.CSV: "CSV"}
+PRESETS = {7: ("7 дней", "Последние 7 дней"), 30: ("30 дней", "Последние 30 дней")}
 
 
-def panel(ctx: Context, section: Section, period: Period, *, message=""):
-    section.require(ctx.access)
+def checked(label: str, selected: bool) -> str:
+    return f"✓ {label}" if selected else label
+
+
+def panel(ctx: Context, section: Section, period: Period):
     ctx.state_to()
-    choices = [item for item in Section if item != Section.AUDIT or ctx.access.allows(Role.AUDITOR)]
-    rows = [
-        [
-            (
-                "✓ " + SECTIONS[item] if item == section else SECTIONS[item],
-                f"report:{item.value}:{period.code}",
-            )
-            for item in choices[i : i + 2]
-        ]
-        for i in range(0, len(choices), 2)
-    ]
-    audience = ""
-    if section == Section.SUBSCRIPTIONS:
-        counts = sorted(ctx.people.audience(), key=lambda row: -row[1])
-        audience = "\n\nПодписчики по темам сейчас\n" + "\n".join(
-            f"{title} — {count}" for title, count in counts[:8]
-        )
+    preset = next((days for days in PRESETS if period == Period.recent(days, ctx.now)), None)
+    title = SECTIONS[section]
+    range_label = PRESETS[preset][1] if preset is not None else "Свой период"
     ctx.say(
-        f"📊 Статистика СНО\n{SECTIONS[section]} · {period.label} МСК\n\n"
-        "Подписчики по темам и очередь обращений отражают состояние на момент формирования. "
-        "CSV по нескольким таблицам придёт в архиве." + audience + (f"\n\n{message}" if message else ""),
-        *rows,
+        formatted(
+            Bold("Статистика СНО"),
+            "\nРаздел · ",
+            Bold(title),
+            f"\nПериод · {range_label}\n{period.label} (МСК)",
+        ),
         [
-            ("7 дней", f"reportquick:{section.value}:7"),
-            ("30 дней", f"reportquick:{section.value}:30"),
-            ("Свой период", f"reportdate:{section.value}:{period.code}"),
+            *(
+                (checked(label, days == preset), f"reportquick:{section.value}:{days}")
+                for days, (label, _) in PRESETS.items()
+            ),
+            (checked("Свой период", preset is None), f"reportdate:{section.value}:{period.code}"),
         ],
+        [(f"Раздел · {title} ⌄", f"reportsections:{section.value}:{period.code}")],
         [
             (name, f"reportfile:{section.value * 10 + kind.value}:{period.code}")
             for kind, name in FORMATS.items()
         ],
-        [("‹ Редакция", "admin")],
+        [("‹ Назад", "admin")],
+    )
+
+
+def sections(ctx: Context, section: Section, period: Period):
+    ctx.state_to()
+    buttons = [
+        (checked(title, item == section), f"report:{item.value}:{period.code}")
+        for item, title in SECTIONS.items()
+        if item != Section.AUDIT or ctx.access.allows(Role.AUDITOR)
+    ]
+    buttons.append(("‹ Назад", f"report:{section.value}:{period.code}"))
+    ctx.say(
+        formatted(Bold("Статистика СНО · Раздел"), "\nВыберите раздел для выгрузки."),
+        *(buttons[i : i + 2] for i in range(0, len(buttons), 2)),
+    )
+
+
+def date_prompt(ctx: Context, section: Section, code: int, error=""):
+    ctx.say(
+        formatted(
+            Bold("Статистика СНО · Свой период"),
+            "\n",
+            error + "\n" if error else "",
+            "Отправьте диапазон дат по МСК.\n",
+            Code("ДД.ММ.ГГГГ — ДД.ММ.ГГГГ"),
+        ),
+        [("Отмена", f"report:{section.value}:{code}")],
     )
 
 
@@ -68,20 +92,18 @@ def action(ctx: Context, name: str, number: int, code: int):
         raise Unavailable from None
     section.require(ctx.access)
     if name == "reportquick":
-        if code not in (7, 30):
+        if code not in PRESETS:
             raise Unavailable
         return panel(ctx, section, Period.recent(code, ctx.now))
     try:
         period = Period.decode(code, ctx.now)
     except ReportLimit as exc:
         return ctx.notice(str(exc))
+    if name == "reportsections":
+        return sections(ctx, section, period)
     if name == "reportdate":
         ctx.state_to(f"reportdate:{section.value}:{period.code}")
-        return ctx.say(
-            "Введите начало и конец периода двумя датами через пробел.\n"
-            f"Например, {period.first:%d.%m.%Y} {period.last:%d.%m.%Y}",
-            [("‹ К отчётам", f"report:{section.value}:{period.code}")],
-        )
+        return date_prompt(ctx, section, period.code)
     if kind:
         if not ctx.outbox.report(
             ctx.chat, {"section": section.value, "period": period.code, "format": kind.value}
@@ -92,6 +114,8 @@ def action(ctx: Context, name: str, number: int, code: int):
             outcome="requested",
             detail=f"{SECTIONS[section]} · {FORMATS[kind]} · {period.label}",
         )
+        if kind == Format.CSV and section not in (Section.POSTS, Section.AUDIT):
+            return ctx.notice("Готовлю CSV. Таблицы придут одним ZIP-архивом.")
         return ctx.notice("Готовлю отчёт. Файл придёт в этот чат.")
     return panel(ctx, section, period)
 
@@ -102,7 +126,7 @@ def dates(ctx: Context, section: int, code: int, text: str):
     try:
         period = Period.parse(text, ctx.now)
     except ReportLimit as exc:
-        return ctx.say(str(exc), [("‹ К отчётам", f"report:{section}:{code}")], HOME)
+        return date_prompt(ctx, chosen, code, error=str(exc))
     return panel(ctx, chosen, period)
 
 

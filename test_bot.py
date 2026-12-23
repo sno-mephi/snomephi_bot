@@ -17,6 +17,7 @@ from aiogram.methods import GetChat, SendMessage
 from aiogram.types import BufferedInputFile, ChatFullInfo, Message, Update
 
 from sno.application.access import Role
+from sno.application.reporting import Period
 from sno.domain import Link
 from sno.legacy import bridge
 from sno.legacy.alerts import scheduled
@@ -1301,7 +1302,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.scoped(STUDENT))
         self.assertEqual(self.scoped(ADMIN)[-4:], ["admin", "post", "drafts", "stats"])
         await self.update("/stats", ADMIN)
-        self.assertIn("Подписчики", self.screen(ADMIN)["text"])
+        self.assertIn("Статистика СНО", self.screen(ADMIN)["text"])
+        await self.update(self.button("reportsections:", ADMIN), ADMIN)
+        self.assertIn("Подписки", str(self.screen(ADMIN)))
         for command in ("/stats", "/drafts", "/post", "/admin"):
             await self.update(command)
             self.assertIn("главному администратору", self.screen()["text"])
@@ -1553,9 +1556,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.grant(44, Role.AUDITOR)
 
         await self.update("/stats", 33)
+        await self.update(self.button("reportsections:", 33), 33)
         self.assertNotIn("report:6:", str(self.screen(33)))
         await self.update(":reportfile:63", 33)
         self.assert_denied()
+        await self.update(self.button("report:0:", 33), 33)
         await self.update(self.button("reportfile:1:", 33), 33)
         await self.flush()
         viewer, name, html = self.api.documents[-1]
@@ -1594,6 +1599,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             details = next(item for item in archive.namelist() if "Детали обращений" in item)
             self.assertIn("'=1+1", archive.read(details).decode("utf-8-sig"))
 
+        await self.update(self.button("reportsections:", 44), 44)
         await self.update(self.button("report:6:", 44), 44)
         await self.update(self.button("reportfile:63:", 44), 44)
         await self.flush()
@@ -1620,6 +1626,39 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.one("SELECT outcome FROM audit_events WHERE action='report_delivery'")[0], "denied"
         )
         self.assertFalse(self.api.documents)
+
+    async def test_report_period_marks_selection_and_survives_section_changes_and_cancel(self):
+        await self.update("/stats", ADMIN)
+        rows = self.screen(ADMIN)["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual([button["text"] for button in rows[0]], ["✓ 7 дней", "30 дней", "Свой период"])
+        await self.update(self.button("reportquick:0:30", ADMIN), ADMIN)
+        month = Period.recent(30, now())
+        self.assertIn(month.label, self.screen(ADMIN)["text"])
+        self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
+        await self.update(self.button("reportsections:", ADMIN), ADMIN)
+        self.assertIn("✓ Сводка", str(self.screen(ADMIN)))
+        await self.update(self.button("report:6:", ADMIN), ADMIN)
+        self.assertIn("Раздел · Аудит", self.screen(ADMIN)["text"])
+        self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
+        await self.update(self.button("reportdate:", ADMIN), ADMIN)
+        self.assertIn("ДД.ММ.ГГГГ — ДД.ММ.ГГГГ", self.screen(ADMIN)["text"])
+        await self.update("ошибка", ADMIN)
+        self.assertIn("Проверьте даты", self.screen(ADMIN)["text"])
+        await self.update(self.button("report:6:", ADMIN), ADMIN)
+        self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
+        await self.update(self.button("reportdate:", ADMIN), ADMIN)
+        custom = Period.recent(3, now())
+        await self.update(custom.label, ADMIN)
+        self.assertIn("✓ Свой период", str(self.screen(ADMIN)))
+        self.assertIn(custom.label, self.screen(ADMIN)["text"])
+        await self.update(self.button("reportsections:", ADMIN), ADMIN)
+        self.assertIn("✓ Аудит", str(self.screen(ADMIN)))
+        await self.update(self.button("report:1:", ADMIN), ADMIN)
+        self.assertIn("✓ Свой период", str(self.screen(ADMIN)))
+        await self.update(self.button("reportfile:11:", ADMIN), ADMIN)
+        payload = self.one("SELECT payload FROM queue WHERE method='report'")[0]
+        self.assertEqual(json.loads(payload), {"section": 1, "period": custom.code, "format": 1})
 
     async def test_audit_preserves_anonymous_author_when_they_end_the_dialog(self):
         await self.update("/start")
@@ -2491,7 +2530,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("newpost", str(self.screen(101)))
         self.assertNotIn("team", str(self.screen(101)))
         await self.update(":stats", 101)
-        self.assertIn("Подписчики по темам", self.screen(101)["text"])
+        self.assertIn("Статистика СНО", self.screen(101)["text"])
+        await self.update(self.button("reportsections:", 101), 101)
+        self.assertIn("Подписки", str(self.screen(101)))
         await self.update(":newpost", 101)
         self.assert_denied()
 
