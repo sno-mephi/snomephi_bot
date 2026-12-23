@@ -12,7 +12,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from xlsxwriter import Workbook
 
-from sno.application.reporting import SECTIONS, Cell, Report, ReportLimit, Section, Table
+from sno.application.reporting import ALL_SECTIONS, Cell, Report, ReportLimit, Section, Table
 from sno.presentation import stamp
 
 PAGE = Template(Path(__file__).with_suffix(".html").read_text(encoding="utf-8"))
@@ -100,8 +100,8 @@ def html(report: Report) -> bytes:
         else ""
     )
     return PAGE.substitute(
-        title="Журнал безопасности" if report.section == Section.AUDIT else "Статистика бота",
-        section=SECTIONS[report.section],
+        title="Журнал безопасности" if report.scope.audit else "Статистика бота",
+        section=escape(report.scope.title),
         period=report.period.label,
         generated=stamp(report.generated),
         note=escape(report.note),
@@ -133,7 +133,7 @@ def metadata(report: Report) -> Table:
         "Об отчёте",
         ("Поле", "Значение"),
         [
-            ("Раздел", SECTIONS[report.section]),
+            ("Разделы", report.scope.title),
             ("Период, МСК", report.period.label),
             ("Сформирован, МСК", stamp(report.generated)),
             ("О данных", report.note),
@@ -178,7 +178,7 @@ def xlsx(report: Report) -> bytes:
                 for column, cell in enumerate(cells):
                     write_cell(sheet, row, column, table.columns[column], cell, day_format, time_format)
             sheet.autofilter(0, 0, len(table.rows), len(table.columns) - 1)
-        if report.section in (Section.OVERVIEW, Section.TICKETS):
+        if Section.TICKETS in report.scope.sections:
             daily = next(table for table in report.tables if table.title == "Обращения по дням")
             plot = book.add_chart({"type": "line"})
             plot.add_series(
@@ -194,7 +194,12 @@ def xlsx(report: Report) -> bytes:
 
 
 def document(report: Report, format: Format) -> Document:
-    name = f"sno-{STEMS[report.section]}-{report.period.first}-{report.period.last}"
+    stem = (
+        STEMS[Section.OVERVIEW]
+        if report.scope.mask == ALL_SECTIONS
+        else "-".join(STEMS[section] for section in report.scope.sections)
+    )
+    name = f"sno-{stem}-{report.period.first}-{report.period.last}"
     if format == Format.HTML:
         data, extension = html(report), "html"
     elif format == Format.XLSX:

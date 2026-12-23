@@ -6,7 +6,7 @@ from sqlite3 import Connection
 from statistics import median
 
 from sno.application.access import Access, Role, describe_roles
-from sno.application.reporting import Period, Report, ReportLimit, Section, Table, local_day
+from sno.application.reporting import Period, Report, ReportLimit, Scope, Section, Table, local_day
 from sno.presentation import MOSCOW, stamp
 from sno.sqlite.database import setting
 
@@ -52,11 +52,11 @@ USAGE = ("contact_request", "contact_details", "history_open", "history_item", "
 MAX_DETAIL_ROWS = 30_000
 
 
-def load_report(db: Connection, section: Section, period: Period, now: int, access: Access) -> Report:
-    section.require(access)
+def load_report(db: Connection, scope: Scope, period: Period, now: int, access: Access) -> Report:
+    scope.require(access)
     period.validate(now)
     service = Reports(db, period, now, access.allows(Role.AUDITOR))
-    return service.build(section)
+    return service.build(scope)
 
 
 class Reports:
@@ -72,7 +72,7 @@ class Reports:
     def query(self, sql: str, *params):
         return [tuple(row) for row in self.db.execute(sql, params)]
 
-    def build(self, section: Section):
+    def build(self, scope: Scope):
         groups = {
             Section.TICKETS: self.tickets,
             Section.TEAM: self.team,
@@ -81,17 +81,13 @@ class Reports:
             Section.USAGE: self.usage,
             Section.AUDIT: self.audit,
         }
-        tables = (
-            [table for key, build in groups.items() if key != Section.AUDIT for table in build()]
-            if section == Section.OVERVIEW
-            else groups[section]()
-        )
+        tables = [table for section in scope.sections for table in groups[section]()]
         since = int(setting(self.db, "reporting_since", str(self.now)))
         note = (
             f"Пассивный сбор событий и посещений ведётся с {stamp(since)} МСК. "
             "Операционные записи доступны с момента их появления в базе."
         )
-        return Report(section, self.period, self.now, tables, self.metrics, note)
+        return Report(scope, self.period, self.now, tables, self.metrics, note)
 
     def tickets(self):
         rows = self.query(

@@ -19,9 +19,6 @@ class Section(IntEnum):
     USAGE = 5
     AUDIT = 6
 
-    def require(self, access: Access):
-        access.require(Role.AUDITOR if self == Section.AUDIT else Role.ANALYST)
-
 
 SECTIONS = {
     Section.OVERVIEW: "Сводка",
@@ -32,6 +29,49 @@ SECTIONS = {
     Section.USAGE: "Использование",
     Section.AUDIT: "Аудит",
 }
+ORDINARY_SECTIONS = tuple(section for section in Section if Section.OVERVIEW < section < Section.AUDIT)
+
+
+def section_bit(section: Section) -> int:
+    return 1 << (section.value - 1)
+
+
+ALL_SECTIONS = (1 << len(ORDINARY_SECTIONS)) - 1
+AUDIT_SECTION = section_bit(Section.AUDIT)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Five independent report sections or the separate security audit."""
+
+    mask: int
+
+    def __post_init__(self):
+        if not (1 <= self.mask <= ALL_SECTIONS or self.mask == AUDIT_SECTION):
+            raise ValueError("Invalid report scope")
+
+    @classmethod
+    def of(cls, section: Section):
+        return cls(ALL_SECTIONS if section == Section.OVERVIEW else section_bit(section))
+
+    @property
+    def audit(self) -> bool:
+        return self.mask == AUDIT_SECTION
+
+    @property
+    def sections(self) -> tuple[Section, ...]:
+        if self.audit:
+            return (Section.AUDIT,)
+        return tuple(section for section in ORDINARY_SECTIONS if self.mask & section_bit(section))
+
+    @property
+    def title(self) -> str:
+        if self.mask == ALL_SECTIONS:
+            return "Все разделы"
+        return ", ".join(SECTIONS[section] for section in self.sections)
+
+    def require(self, access: Access):
+        access.require(Role.AUDITOR if self.audit else Role.ANALYST)
 
 
 def local_day(now: int) -> dt.date:
@@ -108,7 +148,7 @@ class Table:
 
 @dataclass(frozen=True)
 class Report:
-    section: Section
+    scope: Scope
     period: Period
     generated: int
     tables: list[Table]

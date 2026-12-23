@@ -178,6 +178,8 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return dialogs.confirm_end(ctx, 0)
     if command == "/preview":
         return preview_command(ctx)
+    if command == "/cancel" and ctx.state.startswith("reportpick:"):
+        return reports.picker_text(ctx, cancel=True)
     commands = {
         "/start": "home",
         "/help": "home",
@@ -205,6 +207,9 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
     if action == "reportdate":
         ctx.operation = "reportdate"
         return reports.dates(ctx, int(number), int(position), text)
+    if action == "reportpick":
+        ctx.operation = action
+        return reports.picker_text(ctx)
     if action == "rollback":
         ctx.state_to()
         return ctx.say("Возврат отменён.", [("К редакции", "admin")])

@@ -165,6 +165,13 @@ class Flow(unittest.IsolatedAsyncioTestCase):
                     return ":" + button["callback_data"]
         self.fail(f"No button {prefix}")
 
+    def button_named(self, title, user=STUDENT):
+        for row in self.screen(user)["reply_markup"]["inline_keyboard"]:
+            for button in row:
+                if button["text"] == title:
+                    return ":" + button["callback_data"]
+        self.fail(f"No button {title}")
+
     async def flush(self):
         for job in self.db.execute("SELECT * FROM queue WHERE status='ready' ORDER BY id").fetchall():
             await deliver(self.db, self.api, job, TEAM, owner=self.receiver.owner)
@@ -1557,11 +1564,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
         await self.update("/stats", 33)
         await self.update(self.button("reportsections:", 33), 33)
-        self.assertNotIn("report:6:", str(self.screen(33)))
+        self.assertNotIn("reportaudit:", str(self.screen(33)))
         await self.update(":reportfile:63", 33)
         self.assert_denied()
-        await self.update(self.button("report:0:", 33), 33)
-        await self.update(self.button("reportfile:1:", 33), 33)
+        await self.update(self.button_named("Отмена", 33), 33)
+        await self.update(self.button_named("HTML", 33), 33)
         await self.flush()
         viewer, name, html = self.api.documents[-1]
         self.assertEqual(viewer, 33)
@@ -1571,12 +1578,12 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Имя", html)
 
         await self.update("/stats", 44)
-        await self.update(self.button("reportfile:1:", 44), 44)
+        await self.update(self.button_named("HTML", 44), 44)
         await self.flush()
         _, _, html = self.api.documents[-1]
         self.assertIn("&lt;i&gt;Имя&lt;/i&gt;", html)
         self.assertNotIn("SECRET-QUESTION", html)
-        await self.update(self.button("reportfile:2:", 44), 44)
+        await self.update(self.button_named("Excel", 44), 44)
         await self.flush()
         viewer, name, data = self.api.documents[-1]
         self.assertEqual(viewer, 44)
@@ -1591,7 +1598,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
                     if item.startswith("xl/worksheets/sheet")
                 )
             )
-        await self.update(self.button("reportfile:3:", 44), 44)
+        await self.update(self.button_named("CSV", 44), 44)
         await self.flush()
         _, name, data = self.api.documents[-1]
         self.assertTrue(name.endswith(".zip"))
@@ -1600,8 +1607,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("'=1+1", archive.read(details).decode("utf-8-sig"))
 
         await self.update(self.button("reportsections:", 44), 44)
-        await self.update(self.button("report:6:", 44), 44)
-        await self.update(self.button("reportfile:63:", 44), 44)
+        await self.update(self.button_named("Аудит · отдельно", 44), 44)
+        await self.update(self.button_named("CSV", 44), 44)
         await self.flush()
         viewer, name, data = self.api.documents[-1]
         self.assertEqual(viewer, 44)
@@ -1632,33 +1639,88 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         rows = self.screen(ADMIN)["reply_markup"]["inline_keyboard"]
         self.assertEqual(len(rows), 4)
         self.assertEqual([button["text"] for button in rows[0]], ["✓ 7 дней", "30 дней", "Свой период"])
-        await self.update(self.button("reportquick:0:30", ADMIN), ADMIN)
+        await self.update(self.button_named("30 дней", ADMIN), ADMIN)
         month = Period.recent(30, now())
         self.assertIn(month.label, self.screen(ADMIN)["text"])
         self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
         await self.update(self.button("reportsections:", ADMIN), ADMIN)
-        self.assertIn("✓ Сводка", str(self.screen(ADMIN)))
-        await self.update(self.button("report:6:", ADMIN), ADMIN)
-        self.assertIn("Раздел · Аудит", self.screen(ADMIN)["text"])
+        self.assertIn("5 из 5", self.screen(ADMIN)["text"])
+        await self.update(self.button_named("Аудит · отдельно", ADMIN), ADMIN)
+        self.assertIn("Статистика СНО · Аудит", self.screen(ADMIN)["text"])
         self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
         await self.update(self.button("reportdate:", ADMIN), ADMIN)
         self.assertIn("ДД.ММ.ГГГГ — ДД.ММ.ГГГГ", self.screen(ADMIN)["text"])
         await self.update("ошибка", ADMIN)
         self.assertIn("Проверьте даты", self.screen(ADMIN)["text"])
-        await self.update(self.button("report:6:", ADMIN), ADMIN)
+        await self.update(self.button_named("Отмена", ADMIN), ADMIN)
         self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
         await self.update(self.button("reportdate:", ADMIN), ADMIN)
         custom = Period.recent(3, now())
         await self.update(custom.label, ADMIN)
         self.assertIn("✓ Свой период", str(self.screen(ADMIN)))
         self.assertIn(custom.label, self.screen(ADMIN)["text"])
+        await self.update(self.button_named("‹ К статистике", ADMIN), ADMIN)
         await self.update(self.button("reportsections:", ADMIN), ADMIN)
-        self.assertIn("✓ Аудит", str(self.screen(ADMIN)))
-        await self.update(self.button("report:1:", ADMIN), ADMIN)
+        await self.update(self.button_named("Снять все", ADMIN), ADMIN)
+        await self.update(self.button_named("Обращения", ADMIN), ADMIN)
+        await self.update(self.button_named("Готово (1)", ADMIN), ADMIN)
         self.assertIn("✓ Свой период", str(self.screen(ADMIN)))
-        await self.update(self.button("reportfile:11:", ADMIN), ADMIN)
+        await self.update(self.button_named("HTML", ADMIN), ADMIN)
         payload = self.one("SELECT payload FROM queue WHERE method='report'")[0]
-        self.assertEqual(json.loads(payload), {"section": 1, "period": custom.code, "format": 1})
+        self.assertEqual(json.loads(payload), {"scope": 1, "period": custom.code, "format": 1})
+
+    async def test_report_multiselect_is_atomic_and_exports_only_chosen_sections(self):
+        await self.update("/stats", ADMIN)
+        await self.update(self.button("reportsections:", ADMIN), ADMIN)
+        await self.update(self.button_named("Снять все", ADMIN), ADMIN)
+        self.assertIn("0 из 5", self.screen(ADMIN)["text"])
+        self.assertNotIn("reportdone:", str(self.screen(ADMIN)))
+        tickets = self.button_named("Обращения", ADMIN)
+        posts = self.button_named("Рассылки", ADMIN)
+        await self.update(tickets, ADMIN)
+        await self.update(posts, ADMIN)
+        self.assertIn("✓ Обращения", str(self.screen(ADMIN)))
+        self.assertIn("✓ Рассылки", str(self.screen(ADMIN)))
+        apply = self.button_named("Готово (2)", ADMIN)
+        await self.update(apply, ADMIN)
+        self.assertIn("Разделы (2) · Обращения, Рассылки", self.screen(ADMIN)["text"])
+        await self.update(self.button("reportsections:", ADMIN), ADMIN)
+        await self.update(self.button_named("Все разделы", ADMIN), ADMIN)
+        await self.update(self.button_named("Отмена", ADMIN), ADMIN)
+        self.assertIn("Разделы (2) · Обращения, Рассылки", self.screen(ADMIN)["text"])
+        await self.update(apply, ADMIN)
+        self.assertIn("недоступно", self.api.calls("answerCallbackQuery")[-1]["text"])
+        await self.update(self.button("reportsections:", ADMIN), ADMIN)
+        await self.update(self.button_named("Аудит · отдельно", ADMIN), ADMIN)
+        await self.update(self.button_named("30 дней", ADMIN), ADMIN)
+        await self.update(self.button_named("‹ К статистике", ADMIN), ADMIN)
+        self.assertIn("✓ 30 дней", str(self.screen(ADMIN)))
+        self.assertIn("Разделы (2) · Обращения, Рассылки", self.screen(ADMIN)["text"])
+
+        # A mixed audit + ordinary mask is rejected even when sent directly.
+        await self.update(":reportfile:1331", ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE method='report'"))
+        for kind in ("HTML", "Excel", "CSV"):
+            await self.update(self.button_named(kind, ADMIN), ADMIN)
+            await self.flush()
+        html, workbook, csv = self.api.documents[-3:]
+        self.assertTrue(html[1].startswith("sno-tickets-posts-"))
+        self.assertIn("Обращения по темам", html[2])
+        self.assertIn("Рассылки", html[2])
+        self.assertNotIn("Журнал безопасности", html[2])
+        self.assertNotIn("Подписчики по темам", html[2])
+        with ZipFile(io.BytesIO(workbook[2])) as book:
+            sheets = book.read("xl/workbook.xml").decode()
+            self.assertIn("Рассылки", sheets)
+            self.assertNotIn("Подписчики по темам", sheets)
+        with ZipFile(io.BytesIO(csv[2])) as archive:
+            self.assertTrue(any("Рассылки" in name for name in archive.namelist()))
+            self.assertFalse(any("Подписчики" in name or "Журнал" in name for name in archive.namelist()))
+        # A report queued by the previous version still has a single section ID.
+        Outbox(self.db).report(ADMIN, {"section": 4, "period": Period.recent(7, now()).code, "format": 3})
+        await self.flush()
+        self.assertTrue(self.api.documents[-1][1].startswith("sno-posts-"))
+        self.assertTrue(self.api.documents[-1][1].endswith(".csv"))
 
     async def test_audit_preserves_anonymous_author_when_they_end_the_dialog(self):
         await self.update("/start")
