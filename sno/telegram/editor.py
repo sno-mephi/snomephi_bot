@@ -45,7 +45,7 @@ def admin_menu(ctx: Context):
         rows.append([(f"🕒 Отложенные · {ctx.posts.scheduled_count(ctx.user)}", "scheduled")])
         rows.append([(f"На проверке · {ctx.posts.review_count(ctx.user)}", "reviews")])
     if ctx.access.allows(Role.ANALYST):
-        rows.append([("Подписчики", "stats")])
+        rows.append([("📊 Статистика", "stats")])
     if ctx.access.allows(Role.ADMIN):
         rows.append([("Добавить тему", "addtopic")])
     elif ctx.access.allows(Role.MODERATOR):
@@ -88,6 +88,7 @@ def rollback(ctx: Context, action: str, nonce: int):
         raise Unavailable
     ctx.state_to()
     set_value(db, "rollback_requested", 1)
+    ctx.audit("rollback_request")
     ctx.say("Проверяю резервную копию и данные. Сообщу о результате.")
 
 
@@ -245,10 +246,6 @@ def admin_action(ctx: Context, action, num, extra):
     require_action(ctx, action)
     if action in ("reviews", "review", "accept", "returnpost"):
         return review_action(ctx, action, num, extra)
-    if action == "stats":
-        ctx.state_to()
-        lines = [f"{title} — {count}" for title, count in ctx.people.audience()]
-        return ctx.say("Подписчики по темам\n\n" + "\n".join(lines), [("‹ Редакция", "admin")])
     if action == "scheduled":
         return scheduled_list(ctx, num)
     if action == "drafts":
@@ -277,6 +274,7 @@ def post_action(ctx: Context, action: str, num: int, extra: int):
         return editor(ctx, num)
     if action == "unschedule":
         editorial.unschedule(num)
+        ctx.audit("post_unschedule", num)
         return editor(ctx, num)
     if action == "view":
         return preview(ctx, editorial.get(num))
@@ -363,12 +361,13 @@ def publish(ctx: Context, num: int, due: int):
     ctx.state_to()
     if due:
         validate(ctx.posts.get(num).payload)
+        ctx.audit("post_schedule", num, detail=stamp(due) + " МСК")
         return ctx.say(
             f"🕒 Пост №{num} запланирован на {stamp(due)} МСК.",
             [("Открыть пост", f"post:{num}"), ("Отложенные", "scheduled")],
             [("‹ Редакция", "admin")],
         )
-    count = publish_due(ctx.posts, ctx.outbox, ctx.now, immediate_id=num)
+    count = publish_due(ctx.posts, ctx.outbox, ctx.now, immediate_id=num, actor=ctx.user)
     ctx.say(
         f"Пост №{num} опубликован · получателей — {count}",
         [("Доставка", f"post:{num}"), ("К публикациям", "posts")],
@@ -421,8 +420,6 @@ def admin_text(ctx: Context, action, num, payload, file, position=0):
 def require_action(ctx: Context, action: str):
     if action == "addtopic":
         ctx.access.require(Role.ADMIN)
-    elif action == "stats":
-        ctx.access.require(Role.ANALYST)
     elif action in (
         "now",
         "when",

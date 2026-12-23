@@ -15,9 +15,24 @@ class Role(IntFlag):
     ANALYST = 8
     AUTHOR = 16
     OWNER = 32
+    AUDITOR = 64
 
 
-ASSIGNABLE = Role.ADMIN | Role.EDITOR | Role.MODERATOR | Role.ANALYST | Role.AUTHOR
+STANDARD = Role.ADMIN | Role.EDITOR | Role.MODERATOR | Role.ANALYST | Role.AUTHOR
+ASSIGNABLE = STANDARD | Role.AUDITOR
+OWNER_MANAGED = Role.ADMIN | Role.AUDITOR
+ROLE_LABELS = {
+    Role.ADMIN: "Администратор",
+    Role.EDITOR: "Редактор",
+    Role.MODERATOR: "Модератор",
+    Role.ANALYST: "Аналитик",
+    Role.AUTHOR: "Автор",
+    Role.AUDITOR: "Аудитор",
+}
+
+
+def describe_roles(roles: Role) -> str:
+    return ", ".join(label for role, label in ROLE_LABELS.items() if roles & role) or "Пользователь"
 
 
 @dataclass(frozen=True)
@@ -27,9 +42,11 @@ class Access:
     def allows(self, permission: Role) -> bool:
         effective = self.roles
         if effective & Role.OWNER:
-            effective |= Role.ADMIN
+            effective |= Role.ADMIN | Role.AUDITOR
         if effective & Role.ADMIN:
-            effective |= ASSIGNABLE
+            effective |= STANDARD
+        if effective & Role.AUDITOR:
+            effective |= Role.ANALYST
         if effective & Role.EDITOR:
             effective |= Role.AUTHOR | Role.ANALYST
         return effective & permission == permission
@@ -85,7 +102,7 @@ class Team:
         if int(roles) & ~int(ASSIGNABLE):
             raise AccessDenied
         target = self.store.member(person)
-        if (roles | target.roles) & Role.ADMIN:
+        if (roles | target.roles) & OWNER_MANAGED:
             actor.require(Role.OWNER)
         return target
 
@@ -100,7 +117,9 @@ class Team:
     def require_inviter(self, role: Role):
         if not role or int(role) & ~int(ASSIGNABLE):
             raise AccessDenied
-        Access(self.store.member(self.actor).roles).require(Role.OWNER if role & Role.ADMIN else Role.ADMIN)
+        Access(self.store.member(self.actor).roles).require(
+            Role.OWNER if role & OWNER_MANAGED else Role.ADMIN
+        )
 
     def applicant(self, person: int, role: Role) -> Member:
         self.require_inviter(role)

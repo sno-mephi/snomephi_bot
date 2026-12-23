@@ -46,11 +46,16 @@ def show_author(ctx: Context, number: int, profile: ChatFullInfo | None):
     rows = []
     if not profile or profile.id != case.person:
         text += "\n\nTelegram не предоставил данные профиля. Ответить можно через бота."
+        result = "unavailable"
     elif profile.username:
         rows.append([(f"@{profile.username}", f"https://t.me/{profile.username}")])
+        result = "username"
     elif profile.has_private_forwards:
         text += "\n\nАвтор ограничил доступ к профилю. Ответить можно через бота."
+        result = "private"
     else:
         rows.append([("Открыть профиль", f"tg://user?id={case.person}")])
+        result = "id"
+    ctx.audit("contact_details", number, outcome=result)
     rows.append([("‹ К истории", f"thread:{number}")])
     ctx.outbox.show(ctx.chat, message_body(text, rows), ctx.after, ctx.source, profile=number)

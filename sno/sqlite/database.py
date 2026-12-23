@@ -25,6 +25,19 @@ CREATE TABLE IF NOT EXISTS staff(
 CREATE TABLE IF NOT EXISTS role_changes(
     id INTEGER PRIMARY KEY, actor INTEGER NOT NULL, person INTEGER NOT NULL,
     previous INTEGER NOT NULL, current INTEGER NOT NULL, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS role_changes_created ON role_changes(created);
+CREATE TABLE IF NOT EXISTS audit_events(
+    id INTEGER PRIMARY KEY,
+    occurred INTEGER NOT NULL,
+    actor INTEGER,
+    action TEXT NOT NULL,
+    target INTEGER,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS audit_events_occurred ON audit_events(occurred,id);
+CREATE INDEX IF NOT EXISTS audit_events_action ON audit_events(action,occurred);
+CREATE TABLE IF NOT EXISTS daily_activity(
+    day TEXT NOT NULL, person INTEGER NOT NULL, PRIMARY KEY(day,person)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS role_links(
     token TEXT PRIMARY KEY, issuer INTEGER NOT NULL, role INTEGER NOT NULL,
     UNIQUE(issuer,role));
@@ -186,6 +199,7 @@ def initialize(db, bot_id, team_id):
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     with transaction(db):
+        db.execute("INSERT OR IGNORE INTO meta VALUES ('reporting_since',?)", (str(int(time.time())),))
         for key, value in (("bot", bot_id), ("team", team_id)):
             db.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", (key, str(value)))
             if setting(db, key) != str(value):

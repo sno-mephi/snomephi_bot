@@ -16,7 +16,7 @@ def menu_for(state: str, *, access: Access, dialog: bool, now: int) -> tuple[str
         return ("cancel",)
     if mode in QUESTION_DRAFT or (mode == "alias" and args not in ("", "0")):
         return ("preview", "cancel")
-    if mode in ("ask", "name", "alias", "addtopic", "append"):
+    if mode in ("ask", "name", "alias", "addtopic", "append", "reportdate"):
         return ("cancel",)
     if can_write and mode in POST_DRAFT:
         return ("preview", "drafts", "cancel")

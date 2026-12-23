@@ -15,8 +15,10 @@ from aiogram.exceptions import (
 from aiohttp import ClientError
 
 from sno.application.access import Access
+from sno.application.reporting import ReportLimit
 from sno.domain import AccessDenied, Unavailable
 from sno.legacy.store import migrated
+from sno.sqlite.audit import record
 from sno.sqlite.database import setting, transaction
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.publications import Publications
@@ -28,6 +30,7 @@ from sno.telegram.context import publish_due, queue
 from sno.telegram.exports import send_export
 from sno.telegram.history import for_delivery
 from sno.telegram.limits import TelegramLimitError, Traffic
+from sno.telegram.reports import send_report
 from sno.telegram.screens import show
 
 logger = logging.getLogger(__name__)
@@ -48,7 +51,12 @@ def rejected(db, job, team, error, *, history=None):
     outbox = Outbox(db)
     with transaction(db):
         outbox.reject(job, status, now() + delay, code)
-        if not again and history is not None:
+        if not again and job["method"] == "report":
+            record(db, now(), job["chat"], "report_delivery", outcome="failed", detail=str(code))
+            if code != 403:
+                hint = str(error) if isinstance(error, ReportLimit) else "Попробуйте ещё раз через /stats."
+                queue(outbox, job["chat"], f"Не удалось выдать отчёт. {hint}")
+        elif not again and history is not None:
             if code != 403:
                 queue(outbox, job["chat"], f"Не удалось показать историю №{history}. Попробуйте ещё раз.")
         elif not again and job["ticket"]:
@@ -74,6 +82,12 @@ async def record_delivery(save, *args):
             logger.error("Cannot persist delivery: %s", getattr(exc, "sqlite_errorname", "OperationalError"))
             await asyncio.sleep(delay)
             delay = min(delay * 2, 5)
+
+
+def complete_report(outbox: Outbox, job, message: int):
+    with transaction(outbox.db):
+        outbox.complete(job["id"], message)
+        record(outbox.db, now(), job["chat"], "report_delivery")
 
 
 async def deliver(db, bot: Bot, job, team, *, owner: int = 0):
@@ -110,11 +124,19 @@ async def deliver(db, bot: Bot, job, team, *, owner: int = 0):
             if resume is not None:
                 await record_delivery(outbox.continue_export, job["id"], params, resume)
                 return
+        elif method == "report":
+            message_id = await send_report(Directory(db, owner), bot, chat, params)
         else:
             result = await bot(METHODS[method](chat_id=chat, **params))
             message_id = params.get("message_id") if isinstance(result, bool) else result.message_id
     except (AccessDenied, Unavailable):
-        outbox.skip(job["id"])
+        with transaction(db):
+            outbox.skip(job["id"])
+            if method == "report":
+                record(db, now(), chat, "report_delivery", outcome="denied")
+        return
+    except ReportLimit as exc:
+        rejected(db, job, team, exc)
         return
     except NETWORK_ERRORS as exc:
         if isinstance(exc, TelegramBadRequest) and "message is not modified" in exc.message.lower():
@@ -126,7 +148,13 @@ async def deliver(db, bot: Bot, job, team, *, owner: int = 0):
         raise
     except Exception as exc:  # noqa: BLE001 - malformed jobs must not stall unrelated deliveries
         logger.error("Delivery %s invalid: %s", job["id"], type(exc).__name__)
-        outbox.reject(job, "failed", now(), type(exc).__name__)
+        if method == "report":
+            rejected(db, job, team, exc)
+        else:
+            outbox.reject(job, "failed", now(), type(exc).__name__)
+        return
+    if method == "report":
+        await record_delivery(complete_report, outbox, job, message_id)
         return
     await record_delivery(outbox.complete, job["id"], message_id)
 

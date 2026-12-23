@@ -4,7 +4,7 @@ from sno.application.access import Role
 from sno.application.commands import POST_DRAFT, QUESTION_DRAFT
 from sno.domain import Unavailable
 from sno.legacy.catalog import EDITOR, SETTINGS, TIMER, WEEK
-from sno.telegram import dialogs, team
+from sno.telegram import dialogs, reports, team
 from sno.telegram.context import HOME, Context, link_rows
 from sno.telegram.drafts import change, draft, draft_action
 from sno.telegram.editor import admin_action, admin_text, service
@@ -29,6 +29,7 @@ def callback(ctx: Context, data):
     if not re.fullmatch(r"[a-z]+(?::[0-9]{1,16}){0,2}", data):
         return
     action, *args = data.split(":")
+    ctx.operation = action
     num, extra = (list(map(int, args)) + [0, 0])[:2]
     if ctx.chat == ctx.team:
         ctx.access.require(Role.MODERATOR)
@@ -36,6 +37,8 @@ def callback(ctx: Context, data):
         return team.handle(ctx, action, num, extra)
     if ctx.private and ctx.state.startswith("live:") and action not in ("resume", "finish", "end"):
         ctx.state_to()
+    if ctx.private and action in reports.ACTIONS:
+        return reports.action(ctx, action, num, extra)
     if action in ("part", "entry", "thread", "page", "export"):
         return navigate(ctx, action, num, extra)
     if ctx.chat == ctx.team:
@@ -151,6 +154,7 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return dialogs.chat(ctx)
     command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
     if command == "/start" and (match := re.fullmatch(r"/start(?:@\w+)? role_([A-Za-z0-9_-]{24})", text)):
+        ctx.operation = "role_join"
         return team.join(ctx, match[1])
     if command == "/start" and (match := re.fullmatch(r"/start(?:@\w+)? talk_([0-9]{1,14})", text)):
         ctx.access.require(Role.MODERATOR)
@@ -198,6 +202,9 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return menu(ctx)
     action, _, arguments = ctx.state.partition(":")
     number, _, position = arguments.partition(":")
+    if action == "reportdate":
+        ctx.operation = "reportdate"
+        return reports.dates(ctx, int(number), int(position), text)
     if action == "rollback":
         ctx.state_to()
         return ctx.say("Возврат отменён.", [("К редакции", "admin")])

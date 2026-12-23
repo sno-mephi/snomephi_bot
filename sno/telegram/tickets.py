@@ -125,6 +125,7 @@ def team_action(ctx: Context, action, num):
         return invite(ctx, num)
     if action == "contact":
         contact_case(ctx.staff.store, ctx.access, num)
+        ctx.audit("contact_request", num)
         ctx.redirect = contact_link(ctx.username, num)
         return
     if action == "drop":
@@ -134,6 +135,7 @@ def team_action(ctx: Context, action, num):
         pending = ctx.staff.store.pending_reply(num, ctx.user)
         ensure_group_reply(ctx, pending.ticket)
         case, item = ctx.staff.reply(num)
+        ctx.audit("ticket_reply", case.id)
         header = f"СНО · Вопрос №{case.id}"
         response = labeled(item.payload, header)
         if response is None:
@@ -149,12 +151,14 @@ def team_action(ctx: Context, action, num):
         return finish_reply(ctx, "✓ Ответ принят к отправке")
     if action == "take":
         case = ctx.staff.take(num)
+        ctx.audit("ticket_take", num)
         queue(ctx.outbox, case.person, f"Команда СНО взяла обращение №{num} в работу.", ticket=num)
         ctx.notice("В работе")
         update_card(ctx, num, assigned=True)
     elif action == "close":
         dialog = ctx.conversations.for_ticket(num)
         case = ctx.staff.close(num)
+        ctx.audit("ticket_close", num)
         if dialog:
             ctx.conversations.store.finish(num)
             ended(ctx, dialog)

@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>СНО НИЯУ МИФИ · ${title}</title>
+  <style>
+    :root {
+      --bg-page: #ffffff;
+      --bg-card: #fafafa;
+      --bg-control: #f1f1f1;
+      --bg-header: #111111;
+      --bg-header-elev: #1b1f1e;
+
+      --ink-primary: #000000;
+      --ink-strong: #111111;
+      --ink-secondary: #555555;
+      --ink-muted: #777777;
+      --ink-subtle: #888888;
+      --ink-on-dark: #ffffff;
+      --ink-on-dark-muted: #b3bcbc;
+
+      --accent-teal: #506962;
+      --accent-teal-bright: #6c847c;
+      --accent-teal-soft: #e2f3e7;
+      --accent-warm: #c8a96e;
+      --accent-warm-ink: #ae9860;
+      --accent-warm-soft: #fff4d5;
+
+      --rule: #eeeeee;
+      --rule-dark: #2a302e;
+      --grid-line: #bbbbbb;
+
+      --tl-green-bg: #e3f4e8;
+      --tl-green-ink: #689775;
+      --tl-yellow-bg: #fff4d5;
+      --tl-yellow-ink: #ae9860;
+      --tl-red-bg: #fce4e4;
+      --tl-red-ink: #b07777;
+
+      --pill-ok-bg: #e2f3e7;
+      --pill-ok-ink: #669b7a;
+      --pill-fail-bg: #fce4e4;
+      --pill-fail-ink: #b07777;
+      --pill-err-bg: #eef0f1;
+      --pill-err-ink: #798185;
+
+      --sev-resolved: #69967d;
+      --sev-open: #798185;
+      --sev-critical: #ad6c6e;
+
+      --font-sans: Arial, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-serif: Georgia, "Times New Roman", serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --radius-lg: 16px;
+      --radius-md: 14px;
+      --radius-sm: 8px;
+      --radius-pill: 20px;
+
+      --max-w: 1370px;
+      --gutter: 35px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-page);
+      color: var(--ink-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    /* ── Dark Contrasting Masthead ─────────────────────────── */
+    .masthead {
+      position: relative;
+      background: var(--bg-header);
+      color: var(--ink-on-dark);
+      overflow: hidden;
+      border-bottom: 1px solid var(--rule-dark);
+    }
+
+    .masthead-art {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      opacity: 0.9;
+    }
+
+    .masthead-inner {
+      position: relative;
+      z-index: 1;
+      max-width: calc(var(--max-w) + var(--gutter) * 2);
+      margin: 0 auto;
+      padding: 32px var(--gutter) 30px;
+    }
+
+    .masthead-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 10px;
+      line-height: 12px;
+      letter-spacing: 1.2px;
+      text-transform: uppercase;
+      color: var(--ink-on-dark-muted);
+    }
+
+    .eyebrow-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent-teal-bright);
+      display: inline-block;
+    }
+
+    .demo-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: var(--radius-pill);
+      background: rgba(200, 169, 110, 0.14);
+      border: 1px solid rgba(200, 169, 110, 0.45);
+      color: var(--accent-warm);
+      font-size: 11px;
+      line-height: 14px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+
+    .masthead-title {
+      margin: 0;
+      font-size: 38px;
+      line-height: 1.1;
+      font-weight: 500;
+      letter-spacing: -1.4px;
+      color: var(--ink-on-dark);
+    }
+
+    .masthead-title .accent-dot {
+      color: var(--accent-warm);
+    }
+
+    .masthead-sub {
+      margin: 10px 0 0;
+      max-width: 640px;
+      font-size: 16px;
+      line-height: 22px;
+      font-weight: 400;
+      color: var(--ink-on-dark-muted);
+    }
+
+    .meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 26px;
+      margin-top: 22px;
+      padding-top: 16px;
+      border-top: 1px solid var(--rule-dark);
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--ink-on-dark-muted);
+    }
+
+    .meta-item strong {
+      color: var(--ink-on-dark);
+      font-weight: 700;
+    }
+
+    .meta-item .tz {
+      color: var(--accent-warm);
+      font-weight: 600;
+    }
+
+    /* ── Main Report Shell ─────────────────────────────────── */
+    .report-shell {
+      max-width: calc(var(--max-w) + var(--gutter) * 2);
+      margin: 0 auto;
+      padding: 20px var(--gutter) 0;
+    }
+
+    /* ── Optional KPI Grid (omitted in standalone Audit export) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .kpi-card {
+      background: var(--bg-card);
+      border-radius: var(--radius-md);
+      padding: 24px 25px 22px;
+      border-top: 2px solid transparent;
+    }
+
+    .kpi-card--teal {
+      border-top-color: var(--accent-teal);
+    }
+
+    .kpi-card--warm {
+      border-top-color: var(--accent-warm);
+    }
+
+    .kpi-overline {
+      font-size: 10px;
+      line-height: 12px;
+      font-weight: 400;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: var(--ink-secondary);
+    }
+
+    .kpi-value {
+      margin-top: 6px;
+      font-size: 38px;
+      line-height: 42px;
+      font-weight: 600;
+      letter-spacing: -1.5px;
+      color: var(--ink-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .kpi-caption {
+      margin-top: 4px;
+      font-size: 14px;
+      line-height: 19px;
+      color: var(--ink-muted);
+    }
+
+    /* ── Section Navigation ────────────────────────────────── */
+    .section-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px;
+      background: var(--bg-control);
+      border-radius: var(--radius-sm);
+      margin-bottom: 10px;
+    }
+
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      min-height: 28px;
+      padding: 5px 12px;
+      border-radius: 5px;
+      font-size: 13px;
+      line-height: 16px;
+      font-weight: 400;
+      color: var(--ink-primary);
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    .nav-link:hover,
+    .nav-link:focus-visible {
+      background: var(--ink-strong);
+      color: var(--ink-on-dark);
+      outline: none;
+    }
+
+    .nav-hint {
+      font-size: 11px;
+      line-height: 14px;
+      color: var(--ink-secondary);
+      padding: 0 8px;
+    }
+
+    /* ── Report Sheet & Sections ───────────────────────────── */
+    .sheet {
+      background: var(--bg-page);
+    }
+
+    .report-section {
+      padding: 36px 0 48px;
+      border-top: 1px solid var(--rule);
+      scroll-margin-top: 16px;
+    }
+
+    .report-section:first-child {
+      border-top: none;
+      padding-top: 26px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 20px;
+      margin-bottom: 10px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 32px;
+      line-height: 37px;
+      font-weight: 500;
+      letter-spacing: -1.2px;
+      color: var(--ink-primary);
+    }
+
+    .section-index {
+      font-family: var(--font-serif);
+      font-size: 14px;
+      color: var(--accent-teal);
+    }
+
+    .section-desc {
+      margin: 0 0 20px;
+      font-size: 13px;
+      line-height: 18px;
+      color: var(--ink-muted);
+      max-width: 780px;
+    }
+
+    .section-desc strong {
+      color: var(--ink-primary);
+      font-weight: 700;
+    }
+
+    /* ── Inline SVG Chart ──────────────────────────────────── */
+    .chart-card {
+      background: var(--bg-card);
+      border-radius: var(--radius-md);
+      padding: 18px 20px 14px;
+      margin-bottom: 22px;
+      overflow-x: auto;
+    }
+
+    .chart-svg {
+      display: block;
+      width: 100%;
+      min-width: 620px;
+      height: auto;
+    }
+
+    /* ── Repeatable Adaptive Table ─────────────────────────── */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border-top: 1px solid var(--rule);
+    }
+
+    .data-table {
+      width: 100%;
+      min-width: 540px;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .data-table thead th {
+      padding: 10px 8px;
+      font-size: 11px;
+      line-height: 14px;
+      font-weight: 400;
+      color: var(--ink-secondary);
+      text-align: right;
+      border-bottom: 1px solid var(--rule);
+      white-space: nowrap;
+    }
+
+    .data-table thead th:first-child,
+    .data-table thead th.col-left {
+      text-align: left;
+      padding-left: 10px;
+    }
+
+    .data-table tbody td {
+      padding: 8px 8px;
+      font-size: 13px;
+      line-height: 17px;
+      color: var(--ink-primary);
+      text-align: right;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: middle;
+    }
+
+    .data-table tbody td:first-child,
+    .data-table tbody td.col-left {
+      text-align: left;
+      padding-left: 10px;
+    }
+
+    .data-table tbody tr {
+      transition: background-color 120ms ease;
+    }
+
+    .data-table tbody tr:hover {
+      background: var(--bg-card);
+    }
+
+    .data-table tbody tr.row-total td {
+      font-weight: 700;
+      background: var(--bg-card);
+    }
+
+    .data-table tbody tr.row-peak td:first-child {
+      font-weight: 700;
+      color: var(--accent-teal);
+    }
+
+    .cell-date {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .cell-muted {
+      color: var(--ink-subtle);
+      font-size: 12px;
+    }
+
+    .cell-warn {
+      color: var(--tl-red-ink);
+      font-weight: 700;
+    }
+
+    /* ── Status Pills ──────────────────────────────────────── */
+    .pill {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      line-height: 16px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .pill--ok {
+      background: var(--pill-ok-bg);
+      color: var(--pill-ok-ink);
+    }
+
+    .pill--fail {
+      background: var(--pill-fail-bg);
+      color: var(--pill-fail-ink);
+    }
+
+    .pill--err {
+      background: var(--pill-err-bg);
+      color: var(--pill-err-ink);
+    }
+
+    /* ── Audit Traffic Lights & Severity Bars ──────────────── */
+    .audit-date {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
+
+    .tl {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+
+    .tl--green {
+      background: var(--tl-green-bg);
+      border: 2px solid var(--tl-green-ink);
+    }
+
+    .tl--yellow {
+      background: var(--tl-yellow-bg);
+      border: 2px solid var(--tl-yellow-ink);
+    }
+
+    .tl--red {
+      background: var(--tl-red-bg);
+      border: 2px solid var(--tl-red-ink);
+    }
+
+    .sev-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+    }
+
+    .sev-bar {
+      width: 7px;
+      height: 18px;
+      border-radius: 2px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+
+    .sev-bar--resolved { background: var(--sev-resolved); }
+    .sev-bar--open { background: var(--sev-open); }
+    .sev-bar--critical { background: var(--sev-critical); }
+
+    /* ── Footer ────────────────────────────────────────────── */
+    .report-footer {
+      border-top: 1px solid var(--rule);
+      padding: 32px 0 36px;
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 24px;
+      align-items: end;
+    }
+
+    .footer-wordmark {
+      font-size: 28px;
+      line-height: 1;
+      font-weight: 500;
+      letter-spacing: -1px;
+      color: var(--ink-primary);
+      margin-bottom: 10px;
+    }
+
+    .footer-text {
+      font-size: 13px;
+      line-height: 19px;
+      color: var(--ink-muted);
+    }
+
+    .footer-text strong {
+      color: var(--ink-primary);
+      font-weight: 700;
+    }
+
+    .footer-mark {
+      font-size: 120px;
+      line-height: 0.82;
+      font-weight: 700;
+      letter-spacing: -8px;
+      color: var(--ink-strong);
+      user-select: none;
+      text-align: right;
+    }
+
+    /* ── Responsive ────────────────────────────────────────── */
+    @media (max-width: 960px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 720px) {
+      :root {
+        --gutter: 18px;
+      }
+
+      .masthead-inner {
+        padding: 24px var(--gutter) 22px;
+      }
+
+      .masthead-title {
+        font-size: 26px;
+        letter-spacing: -0.9px;
+      }
+
+      .masthead-sub {
+        font-size: 14px;
+        line-height: 20px;
+      }
+
+      .meta-row {
+        gap: 8px 16px;
+        font-size: 11px;
+      }
+
+      .kpi-grid {
+        gap: 10px;
+      }
+
+      .kpi-card {
+        padding: 16px;
+      }
+
+      .kpi-value {
+        font-size: 28px;
+        line-height: 32px;
+        letter-spacing: -1px;
+      }
+
+      .kpi-caption {
+        font-size: 12px;
+      }
+
+      .report-section {
+        padding: 26px 0 34px;
+      }
+
+      .section-title {
+        font-size: 25px;
+        line-height: 30px;
+      }
+
+      .data-table thead th,
+      .data-table tbody td {
+        padding: 7px 6px;
+        font-size: 12px;
+      }
+
+      .report-footer {
+        grid-template-columns: 1fr;
+        gap: 16px;
+      }
+
+      .footer-mark {
+        font-size: 76px;
+        letter-spacing: -5px;
+        text-align: left;
+      }
+    }
+
+    /* ── Print Styles ──────────────────────────────────────── */
+    @media print {
+      @page {
+        margin: 14mm;
+      }
+
+      body {
+        background: #ffffff;
+        color: #000000;
+        font-size: 11pt;
+      }
+
+      .masthead {
+        background: #111111 !important;
+        color: #ffffff !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      .section-nav {
+        display: none;
+      }
+
+      .report-shell {
+        padding: 12px 0 0;
+        max-width: none;
+      }
+
+      .kpi-grid {
+        grid-template-columns: repeat(4, 1fr);
+        gap: 10px;
+        break-inside: avoid;
+      }
+
+      .kpi-card,
+      .chart-card {
+        background: #fafafa !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+        break-inside: avoid;
+      }
+
+      .report-section {
+        padding: 18px 0 22px;
+      }
+
+      .table-wrap {
+        overflow: visible;
+      }
+
+      .data-table {
+        min-width: 0;
+      }
+
+      .data-table thead {
+        display: table-header-group;
+      }
+
+      .data-table tr {
+        break-inside: avoid;
+      }
+
+      .pill, .tl, .sev-bar {
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      .report-footer {
+        break-inside: avoid;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Dark Contrasting Masthead with Delicate Scientific Lines -->
+  <header class="masthead">
+    <svg class="masthead-art" viewBox="0 0 1440 240" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <g fill="none" stroke-width="1">
+        <!-- Subtle coordinate grid -->
+        <line x1="0" y1="60" x2="1440" y2="60" stroke="#1f2624" />
+        <line x1="0" y1="120" x2="1440" y2="120" stroke="#1f2624" />
+        <line x1="0" y1="180" x2="1440" y2="180" stroke="#1f2624" />
+        <line x1="980" y1="0" x2="980" y2="240" stroke="#1f2624" />
+        <line x1="1160" y1="0" x2="1160" y2="240" stroke="#1f2624" />
+        <line x1="1340" y1="0" x2="1340" y2="240" stroke="#1f2624" />
+        <!-- Scientific orbital arcs (MEPhI / SNO motif) -->
+        <ellipse cx="1230" cy="120" rx="230" ry="74" stroke="#506962" stroke-opacity="0.55" transform="rotate(-16 1230 120)" />
+        <ellipse cx="1230" cy="120" rx="230" ry="74" stroke="#c8a96e" stroke-opacity="0.35" transform="rotate(24 1230 120)" />
+        <circle cx="1230" cy="120" r="108" stroke="#506962" stroke-opacity="0.3" stroke-dasharray="3 5" />
+        <circle cx="1230" cy="120" r="4" fill="#c8a96e" stroke="none" />
+        <circle cx="1064" cy="166" r="3" fill="#6c847c" stroke="none" />
+        <circle cx="1372" cy="78" r="3" fill="#6c847c" stroke="none" />
+      </g>
+    </svg>
+
+    <div class="masthead-inner">
+      <div class="masthead-top">
+        <span class="eyebrow">
+          <span class="eyebrow-dot" aria-hidden="true"></span>
+          Операционный офлайн-отчёт · Telegram-бот
+        </span>
+      </div>
+
+      <h1 class="masthead-title">СНО НИЯУ МИФИ <span class="accent-dot">·</span> ${title}</h1>
+      <p class="masthead-sub">${note}</p>
+
+      <div class="meta-row">
+        <span class="meta-item">Период: <strong>${period}</strong> <span class="tz">МСК</span></span>
+        <span class="meta-item">Сформирован: <strong>${generated} МСК</strong></span>
+        <span class="meta-item">Источник: <strong>Бот СНО · Telegram</strong></span>
+        <span class="meta-item">Режим: <strong>${section}</strong></span>
+      </div>
+    </div>
+  </header>
+
+  <main class="report-shell">
+
+    ${metrics}
+    <nav class="section-nav" aria-label="Навигация по секциям">
+      <div class="nav-links">${navigation}</div>
+      <span class="nav-hint">Офлайн HTML · Печать A4</span>
+    </nav>
+
+    <div class="sheet">
+      ${tables}
+      <!-- Footer -->
+      <footer class="report-footer">
+        <div>
+          <div class="footer-wordmark">СНО НИЯУ МИФИ</div>
+          <div class="footer-text">
+            <strong>${title}</strong> · Офлайн-отчёт
+          </div>
+        </div>
+
+        <div class="footer-text">
+          Источник: <strong>Бот СНО · Telegram</strong><br>
+          Период: ${period} (МСК)<br>
+        </div>
+
+        <div class="footer-mark" aria-hidden="true">СНО</div>
+      </footer>
+
+    </div>
+  </main>
+
+</body>
+</html>

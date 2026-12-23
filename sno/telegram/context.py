@@ -5,6 +5,7 @@ from sno.application.dialogs import Conversations
 from sno.application.publishing import release_due
 from sno.application.tickets import StudentTickets, TeamTickets
 from sno.domain import Post
+from sno.sqlite.audit import record
 from sno.sqlite.inbox import Inbox
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.people import People
@@ -44,12 +45,15 @@ def link_rows(post: Post):
     return [[(link.label, link.url)] for link in post.links]
 
 
-def publish_due(publications, outbox, now, *, immediate_id=None, scheduled_id=None):
+def publish_due(publications, outbox, now, *, immediate_id=None, scheduled_id=None, actor=None):
     recipients = 0
     for broadcast in release_due(publications, now, immediate_id or scheduled_id):
         post = broadcast.post
         method, params = render(message_body(post.payload, link_rows(post)))
         outbox.broadcast(broadcast.recipients, method, params, post.id)
+        record(
+            outbox.db, now, actor, "post_publish", post.id, detail=f"Получатели: {len(broadcast.recipients)}"
+        )
         if immediate_id == post.id:
             recipients = len(broadcast.recipients)
             continue
@@ -88,8 +92,13 @@ class Context:
     source: int | None = None
     toast: str | None = None
     alert: bool = False
+    operation: str = ""
+
+    def audit(self, action: str, target: int | None = None, *, outcome: str = "ok", detail: str = ""):
+        record(self.people.db, self.now, self.user, action, target, outcome=outcome, detail=detail)
 
     def deny(self):
+        self.audit("access_denied", outcome="denied", detail=self.operation)
         text = denial(self.contact)
         if self.source:
             self.toast = text[:200]

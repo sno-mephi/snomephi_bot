@@ -69,10 +69,12 @@ def subscriptions(ctx: Context, action: str, num: int, page: int):
     if action == "unsub":
         if ctx.state != f"mute:{num}:{page}":
             return ctx.notice("Выбор уже изменился. Откройте подписки заново.")
-        ctx.people.mute(ctx.user)
+        for (topic,) in ctx.people.mute(ctx.user):
+            ctx.audit("unsubscribe", topic)
         ctx.notice("Все подписки отключены")
     if action == "toggle":
         title, enabled = ctx.people.toggle(ctx.user, num)
+        ctx.audit("subscribe" if enabled else "unsubscribe", num)
         ctx.notice(("Включено · " if enabled else "Отключено · ") + title)
     return topics(ctx, page=page)
 

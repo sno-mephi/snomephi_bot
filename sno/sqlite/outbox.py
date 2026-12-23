@@ -42,6 +42,14 @@ class Outbox:
         ).fetchone():
             self.enqueue(chat, "export", {"through": through, "after": 0, "part": 1}, ticket)
 
+    def report(self, chat: int, params: dict) -> bool:
+        if self.db.execute(
+            "SELECT 1 FROM queue WHERE chat=? AND method='report' AND status='ready'", (chat,)
+        ).fetchone():
+            return False
+        self.enqueue(chat, "report", params)
+        return True
+
     def continue_export(self, job: int, params: dict, after: int):
         self.db.execute(
             "UPDATE queue SET payload=?,attempts=0,error=NULL,due=0 WHERE id=?",

@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+import io
 import itertools
 import json
 import sqlite3
@@ -8,6 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
@@ -65,7 +67,10 @@ class FakeTelegram(Bot):
             raise self.failure
         name = method.__api_method__
         if name == "sendDocument" and isinstance(method.document, BufferedInputFile):
-            self.documents.append((method.chat_id, method.document.filename, method.document.data.decode()))
+            data = method.document.data
+            self.documents.append(
+                (method.chat_id, method.document.filename, data if data.startswith(b"PK") else data.decode())
+            )
         params = method.model_dump(exclude_none=True, exclude_defaults=True)
         if name in ("setMyCommands", "deleteMyCommands"):
             self.sent.append((name, method.model_dump(exclude_none=True)))
@@ -1538,6 +1543,84 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.flush()
         self.assertEqual(self.api.documents[1][0], ADMIN)
 
+    async def test_reports_export_all_formats_with_permissions_and_safe_cells(self):
+        await self.update("/name")
+        await self.update("=1+1 <i>Имя</i>")
+        await self.update("SECRET-QUESTION")
+        await self.update(self.button("send:"))
+        await self.flush()
+        await self.grant(33, Role.ANALYST)
+        await self.grant(44, Role.AUDITOR)
+
+        await self.update("/stats", 33)
+        self.assertNotIn("report:6:", str(self.screen(33)))
+        await self.update(":reportfile:63", 33)
+        self.assert_denied()
+        await self.update(self.button("reportfile:1:", 33), 33)
+        await self.flush()
+        viewer, name, html = self.api.documents[-1]
+        self.assertEqual(viewer, 33)
+        self.assertTrue(name.endswith(".html"))
+        self.assertIn("Обращения по темам", html)
+        self.assertNotIn("SECRET-QUESTION", html)
+        self.assertNotIn("Имя", html)
+
+        await self.update("/stats", 44)
+        await self.update(self.button("reportfile:1:", 44), 44)
+        await self.flush()
+        _, _, html = self.api.documents[-1]
+        self.assertIn("&lt;i&gt;Имя&lt;/i&gt;", html)
+        self.assertNotIn("SECRET-QUESTION", html)
+        await self.update(self.button("reportfile:2:", 44), 44)
+        await self.flush()
+        viewer, name, data = self.api.documents[-1]
+        self.assertEqual(viewer, 44)
+        self.assertTrue(name.endswith(".xlsx"))
+        with ZipFile(io.BytesIO(data)) as book:
+            self.assertIn("Детали обращений", book.read("xl/workbook.xml").decode())
+            self.assertIn("=1+1", book.read("xl/sharedStrings.xml").decode())
+            self.assertFalse(
+                any(
+                    b"<f>" in book.read(item)
+                    for item in book.namelist()
+                    if item.startswith("xl/worksheets/sheet")
+                )
+            )
+        await self.update(self.button("reportfile:3:", 44), 44)
+        await self.flush()
+        _, name, data = self.api.documents[-1]
+        self.assertTrue(name.endswith(".zip"))
+        with ZipFile(io.BytesIO(data)) as archive:
+            details = next(item for item in archive.namelist() if "Детали обращений" in item)
+            self.assertIn("'=1+1", archive.read(details).decode("utf-8-sig"))
+
+        await self.update(self.button("report:6:", 44), 44)
+        await self.update(self.button("reportfile:63:", 44), 44)
+        await self.flush()
+        viewer, name, data = self.api.documents[-1]
+        self.assertEqual(viewer, 44)
+        self.assertTrue(name.endswith(".csv"))
+        self.assertIn("Отказ в доступе", data)
+        self.assertIn("Изменение ролей", data)
+        self.assertTrue(self.api.calls("sendDocument")[-1]["protect_content"])
+        self.assertEqual(self.one("SELECT count(*) FROM audit_events WHERE action='report_delivery'")[0], 5)
+
+    async def test_audit_role_revocation_skips_pending_export_and_is_owner_managed(self):
+        await self.grant(33, Role.ADMIN)
+        await self.grant(44, Role.AUDITOR, Role.ANALYST)
+        await self.update(":report:6", 33)
+        self.assert_denied()
+        await self.update(":links:64", 33)
+        self.assert_denied()
+        await self.update(":reportfile:63", 44)
+        await self.revoke(44)
+        await self.flush()
+        self.assertEqual(self.one("SELECT status FROM queue WHERE method='report'")[0], "skipped")
+        self.assertEqual(
+            self.one("SELECT outcome FROM audit_events WHERE action='report_delivery'")[0], "denied"
+        )
+        self.assertFalse(self.api.documents)
+
     async def test_history_callbacks_enforce_access_and_draft_visibility(self):
         await self.ticket_with_history(2)
         await self.update(":write:1")
@@ -2481,7 +2564,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
     async def test_invite_multiple_roles_never_bypasses_owner_rights(self):
         await self.grant(33, Role.ADMIN)
-        for mask, actor in ((3, 33), (33, ADMIN), (64, ADMIN)):
+        for mask, actor in ((3, 33), (33, ADMIN), (64, 33), (128, ADMIN)):
             await self.update(f":links:{mask}", actor)
             self.assert_denied()
         await self.update(":links", 33)

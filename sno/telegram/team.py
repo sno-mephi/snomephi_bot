@@ -10,7 +10,8 @@ from aiogram.types import (
     UsersShared,
 )
 
-from sno.application.access import Access, Member, Request, Role, Team
+from sno.application.access import OWNER_MANAGED, ROLE_LABELS, Access, Member, Request, Role, Team
+from sno.application.access import describe_roles as labels
 from sno.domain import AccessDenied, Unavailable
 from sno.presentation import short, stamp
 from sno.sqlite.roles import PAGE
@@ -18,13 +19,6 @@ from sno.telegram.context import HOME, Context, queue
 from sno.telegram.dialogs import release_responder
 from sno.telegram.screens import ROLE_GUIDE
 
-LABELS = {
-    Role.ADMIN: "Администратор",
-    Role.EDITOR: "Редактор",
-    Role.MODERATOR: "Модератор",
-    Role.ANALYST: "Аналитик",
-    Role.AUTHOR: "Автор",
-}
 BACK = [("‹ Команда", "team")]
 ACTIONS = {
     "team",
@@ -46,19 +40,15 @@ ACTIONS = {
 }
 
 
-def labels(roles: Role):
-    return ", ".join(label for role, label in LABELS.items() if roles & role) or "Пользователь"
-
-
 def available(ctx: Context):
-    return [role for role in LABELS if role != Role.ADMIN or ctx.access.allows(Role.OWNER)]
+    return [role for role in ROLE_LABELS if not role & OWNER_MANAGED or ctx.access.allows(Role.OWNER)]
 
 
 def role_buttons(ctx: Context, selected: Role, action: str, nonce: int):
     buttons = []
     for role in available(ctx):
         mark = "✅" if selected & role else "▫️"
-        buttons.append((f"{mark} {LABELS[role]}", f"{action}:{nonce}:{int(role)}"))
+        buttons.append((f"{mark} {ROLE_LABELS[role]}", f"{action}:{nonce}:{int(role)}"))
     rows = []
     if ctx.access.allows(Role.OWNER):
         rows.append([buttons.pop(0)])
@@ -150,7 +140,7 @@ def card(ctx: Context, member: Member, selected: Role | None = None):
     if selected is None:
         selected = member.roles
     header = f"{member.name}\nTelegram ID · {member.person}\nСейчас · {labels(member.roles)}"
-    if member.person == ctx.user or member.roles & Role.ADMIN and not ctx.access.allows(Role.OWNER):
+    if member.person == ctx.user or member.roles & OWNER_MANAGED and not ctx.access.allows(Role.OWNER):
         ctx.state_to()
         return ctx.say(header + "\n\nМенять права этого сотрудника может только владелец.", BACK)
     nonce = secrets.randbits(42)
@@ -171,7 +161,7 @@ def changed(ctx: Context, member: Member, selected: Role):
     if member.roles == selected:
         return
     if Access(member.roles).loses(Role.MODERATOR, selected):
-        release_responder(ctx.conversations.store, ctx.outbox, ctx.team, member.person)
+        release_responder(ctx.conversations.store, ctx.outbox, ctx.team, member.person, actor=ctx.user)
     if ctx.people.registered(member.person):
         queue(
             ctx.outbox,
@@ -258,6 +248,7 @@ def invitation_action(ctx: Context, action: str, nonce: int, value: int):
         raise Unavailable
     roles = Role(mask)
     token = Team(ctx.directory, ctx.user, ctx.now).invite(roles)
+    ctx.audit("role_link", detail=labels(roles))
     ctx.state_to()
     url = f"https://t.me/{ctx.username}?start=role_{token}"
     share = "https://t.me/share/url?" + urlencode({"url": url, "text": f"СНО · {labels(roles)}"})
@@ -290,6 +281,7 @@ def join(ctx: Context, token: str):
     ctx.state_to()
     if not request:
         return ctx.say("Ваша заявка уже ждёт решения владельца.", HOME)
+    ctx.audit("role_request", request.number, detail=labels(request.role))
     body, buttons = request_body(ctx, request)
     queue(ctx.outbox, ctx.directory.owner, body, [buttons])
     ctx.say(f"Заявка отправлена владельцу.\nРоли · {labels(role)}\nЯ сообщу о решении.", HOME)
@@ -317,6 +309,9 @@ def requests(ctx: Context, action: str, number: int):
         return ctx.say(body, buttons, [("‹ Заявки", "requests")])
     approved = action == "approve"
     request = team.decide(number, approved)
+    ctx.audit(
+        "role_approve" if approved else "role_decline", request.member.person, detail=labels(request.role)
+    )
     member, role = request.member, request.role
     if approved:
         changed(ctx, member, member.roles | role)

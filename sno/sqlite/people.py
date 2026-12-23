@@ -39,7 +39,7 @@ class People:
         self.db.execute("INSERT INTO topics(title) VALUES (?)", (title,))
 
     def mute(self, user):
-        self.db.execute("DELETE FROM subscriptions WHERE person=?", (user,))
+        return self.db.execute("DELETE FROM subscriptions WHERE person=? RETURNING topic", (user,)).fetchall()
 
     def toggle(self, user, topic):
         row = self.db.execute("SELECT title FROM topics WHERE id=?", (topic,)).fetchone()

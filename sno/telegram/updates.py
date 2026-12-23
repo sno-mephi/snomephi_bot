@@ -13,6 +13,7 @@ from sno.application.access import Access, Role
 from sno.application.dialogs import Busy, Conversations, OwnQuestion
 from sno.application.tickets import StudentTickets, TeamTickets
 from sno.domain import AccessDenied, AlreadyAssigned, Unavailable
+from sno.sqlite.audit import activity
 from sno.sqlite.database import set_value, setting, transaction
 from sno.sqlite.dialogs import Dialogs
 from sno.sqlite.files import Attachments
@@ -131,6 +132,7 @@ class Receiver:
                 self.directory.identify(user, profile)
             if ctx.private:
                 ctx.state = ctx.people.start(user, now)
+                activity(self.db, now, user)
                 if (
                     setting(self.db, "migration") == "done"
                     and self.db.execute("DELETE FROM old_keyboards WHERE person=?", (user,)).rowcount
@@ -219,6 +221,7 @@ class Receiver:
                 case = contact_case(Tickets(self.db), access, number)
                 profile = await lookup(bot, case.person)
             with self.dialog(event_update, message.from_user, chat, after=message.message_id) as ctx:
+                ctx.operation = "contact"
                 show_author(ctx, number, profile)
             return
         elif message.users_shared:

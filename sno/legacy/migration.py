@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from sno.domain import Link
 from sno.legacy.catalog import TOPIC_NAMES, buttons, draft, payload, timestamp
 from sno.legacy.store import Collections, decode, migrated
+from sno.sqlite.audit import record
 from sno.sqlite.database import backup, encode, set_value, setting, transaction
 from sno.sqlite.outbox import Outbox
 from sno.sqlite.roles import LEGACY_STAFF, Directory
@@ -164,6 +165,7 @@ def apply(db: sqlite3.Connection, plan: Plan, owner: int):
         set_value(db, "legacy_editors", encode(sorted(plan.editors)))
         set_value(db, "migration", "done")
         set_value(db, "migration_time", int(time.time()))
+        record(db, now, owner, "migration")
         for key in ("rollback_requested", "rollback_closed", "mirror_time", "bridge_return"):
             set_value(db, key, 0)
         set_value(db, "backup", 0)
@@ -193,6 +195,7 @@ class Migration:
         if setting(self.db, "migration") == "running":
             return "Перенос уже идёт. Сообщу о завершении."
         set_value(self.db, "migration", "running")
+        record(self.db, int(time.time()), self.owner, "migration", outcome="requested")
         self.wake.set()
         return "Начал перенос в фоне. Пока работает старая версия."
 
@@ -235,6 +238,7 @@ class Migration:
                 logger.error("Migration failed: %s", type(exc).__name__)
                 with transaction(self.db):
                     set_value(self.db, "migration", "failed")
+                    record(self.db, int(time.time()), self.owner, "migration", outcome="failed")
                     queue(
                         Outbox(self.db),
                         self.owner,

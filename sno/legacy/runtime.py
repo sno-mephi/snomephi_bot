@@ -18,6 +18,7 @@ from sno.legacy.alerts import scheduled
 from sno.legacy.interaction import QUESTION_MEDIA, Interaction
 from sno.legacy.migration import Migration
 from sno.legacy.store import Collections, migrated
+from sno.sqlite.audit import record
 from sno.sqlite.database import backup, set_value, setting, transaction
 from sno.telegram.api import NETWORK_ERRORS
 from sno.telegram.content import TooLarge, content, download, download_file
@@ -80,6 +81,7 @@ class VersionedReceiver(Receiver):
                 await self.rollback()
             except Exception as exc:  # noqa: BLE001 - any failed check keeps the new mode
                 logger.error("Rollback cancelled: %s", type(exc).__name__)
+                record(self.db, now, self.owner, "rollback", outcome="failed")
                 queue(
                     self.outbox,
                     self.owner,
@@ -105,6 +107,7 @@ class VersionedReceiver(Receiver):
                 set_value(self.db, "migration", "rollback")
                 set_value(self.db, "bridge_return", 1)
                 set_value(self.db, "mirror_time", int(time.time()))
+                record(self.db, int(time.time()), self.owner, "rollback")
                 queue(
                     self.outbox,
                     self.owner,

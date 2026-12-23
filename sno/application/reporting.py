@@ -1,0 +1,114 @@
+"""Report periods, permissions and the data shared by all three export formats."""
+
+import datetime as dt
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import IntEnum
+
+from sno.application.access import Access, Role
+from sno.presentation import MOSCOW
+
+
+class Section(IntEnum):
+    OVERVIEW = 0
+    TICKETS = 1
+    TEAM = 2
+    SUBSCRIPTIONS = 3
+    POSTS = 4
+    USAGE = 5
+    AUDIT = 6
+
+    def require(self, access: Access):
+        access.require(Role.AUDITOR if self == Section.AUDIT else Role.ANALYST)
+
+
+SECTIONS = {
+    Section.OVERVIEW: "Сводка",
+    Section.TICKETS: "Обращения",
+    Section.TEAM: "Команда",
+    Section.SUBSCRIPTIONS: "Подписки",
+    Section.POSTS: "Рассылки",
+    Section.USAGE: "Использование",
+    Section.AUDIT: "Аудит",
+}
+
+
+def local_day(now: int) -> dt.date:
+    return dt.datetime.fromtimestamp(now, MOSCOW).date()
+
+
+class ReportLimit(ValueError):
+    """The selected period is invalid or too large to export."""
+
+
+@dataclass(frozen=True)
+class Period:
+    first: dt.date
+    last: dt.date
+
+    def validate(self, now: int):
+        if not (self.first <= self.last <= local_day(now)) or (self.last - self.first).days >= 366:
+            raise ReportLimit("Укажите период до 366 дней, заканчивающийся сегодня или раньше.")
+        return self
+
+    @classmethod
+    def recent(cls, days: int, now: int):
+        today = local_day(now)
+        return cls(today - dt.timedelta(days=days - 1), today)
+
+    @classmethod
+    def decode(cls, code: int, now: int):
+        if not code:
+            return cls.recent(7, now)
+        text = str(code)
+        try:
+            if len(text) != 16:
+                raise ValueError
+            period = cls(dt.date.fromisoformat(text[:8]), dt.date.fromisoformat(text[8:]))
+        except ValueError:
+            raise ReportLimit("Некорректный период. Выберите даты заново.") from None
+        return period.validate(now)
+
+    @classmethod
+    def parse(cls, text: str, now: int):
+        try:
+            first, last = (dt.datetime.strptime(value, "%d.%m.%Y").date() for value in text.split())
+        except ValueError:
+            raise ReportLimit("Введите две даты через пробел в формате ДД.ММ.ГГГГ ДД.ММ.ГГГГ.") from None
+        return cls(first, last).validate(now)
+
+    @property
+    def code(self) -> int:
+        return int(self.first.strftime("%Y%m%d") + self.last.strftime("%Y%m%d"))
+
+    @property
+    def bounds(self) -> tuple[int, int]:
+        def start(day: dt.date) -> int:
+            return int(dt.datetime.combine(day, dt.time.min, MOSCOW).timestamp())
+
+        return start(self.first), start(self.last + dt.timedelta(days=1))
+
+    @property
+    def label(self) -> str:
+        return f"{self.first:%d.%m.%Y} — {self.last:%d.%m.%Y}"
+
+
+Cell = str | int | float | None
+
+
+@dataclass(frozen=True)
+class Table:
+    title: str
+    columns: tuple[str, ...]
+    rows: Sequence[tuple[Cell, ...]]
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class Report:
+    section: Section
+    period: Period
+    generated: int
+    tables: list[Table]
+    metrics: dict[str, Cell]
+    note: str

@@ -1,11 +1,14 @@
 """Private, two-way chat. The group is only the entry point and status board."""
 
+import time
+
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from aiogram.utils.formatting import BlockQuote, Bold
 
 from sno.application.access import Role
 from sno.domain import Dialog, Ticket, Unavailable
 from sno.presentation import short, summary
+from sno.sqlite.audit import record
 from sno.sqlite.tickets import Tickets
 from sno.telegram.api import keyboard
 from sno.telegram.contacts import AUTHOR_BUTTON, has_contact
@@ -53,9 +56,10 @@ def controls(case: Ticket, *, closed=False, responder="", assigned=False):
     ]
 
 
-def release_responder(store, outbox, team: int, person: int):
+def release_responder(store, outbox, team: int, person: int, *, actor: int | None = None):
     dialog, numbers = store.release_responder(person)
     for ticket in numbers:
+        record(outbox.db, int(time.time()), actor, "ticket_requeue", ticket, detail=str(person))
         refresh_card(outbox, team, ticket)
     if dialog:
         for participant in (dialog.student, person):
@@ -137,6 +141,7 @@ def resume(ctx: Context, number: int):
 
 def begin(ctx: Context, number: int):
     dialog = ctx.conversations.begin(number)
+    ctx.audit("ticket_begin", number)
     update_card(ctx, number, responder=ctx.profile)
     queue(
         ctx.outbox,
@@ -207,6 +212,7 @@ def confirm_end(ctx: Context, number: int):
 
 def finish(ctx: Context, number: int):
     dialog = ctx.conversations.finish(number)
+    ctx.audit("ticket_close", number)
     update_card(ctx, number, closed=True)
     ended(ctx, dialog, ctx.user)
     ctx.state_to()
