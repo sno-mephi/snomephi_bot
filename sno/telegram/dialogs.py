@@ -8,7 +8,7 @@ from sno.domain import Dialog, Ticket, Unavailable
 from sno.presentation import short, summary
 from sno.sqlite.tickets import Tickets
 from sno.telegram.api import keyboard
-from sno.telegram.contacts import has_contact
+from sno.telegram.contacts import AUTHOR_BUTTON, has_contact
 from sno.telegram.context import HOME, Context, queue
 from sno.telegram.formatting import formatted, labeled
 
@@ -41,7 +41,7 @@ def pause(ctx: Context):
 
 def controls(case: Ticket, *, closed=False, responder="", assigned=False):
     num = case.id
-    contact = [("Профиль автора", f"contact:{num}")] if has_contact(case) else []
+    contact = [(AUTHOR_BUTTON, f"contact:{num}")] if has_contact(case) else []
     if closed:
         return [[(f"✓ Закрыто · История №{num}", f"thread:{num}"), *contact]]
     title = f"💬 Отвечает {short(responder, 24)}" if responder else "💬 Ответить"

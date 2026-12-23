@@ -994,7 +994,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Иванов Иван Иванович", cards[1]["text"])
         self.assertNotIn("demo_user", str(cards))
         self.assertNotIn("contact:", str(cards[0]["reply_markup"]))
-        self.assertIn("contact:2", str(cards[1]["reply_markup"]))
+        self.assertIn(
+            {"text": "Автор", "callback_data": "contact:2"},
+            cards[1]["reply_markup"]["inline_keyboard"][1],
+        )
         with patch.object(self.api, "get_chat") as get_chat:
             await self.update("/start contact_1", ADMIN)
             self.assertIn("неактуальна", self.screen(ADMIN)["text"])

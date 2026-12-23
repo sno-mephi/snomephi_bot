@@ -11,6 +11,7 @@ from sno.application.history import HistoryStore
 from sno.domain import Status, Ticket, Unavailable
 from sno.telegram.context import Context, message_body
 
+AUTHOR_BUTTON = "Автор"
 CONTACT_START = re.compile(r"/start(?:@\w+)? contact_([0-9]{1,16})")
 
 
