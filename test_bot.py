@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.methods import SendMessage
-from aiogram.types import BufferedInputFile, Message, Update
+from aiogram.methods import GetChat, SendMessage
+from aiogram.types import BufferedInputFile, ChatFullInfo, Message, Update
 
 from sno.application.access import Role
 from sno.domain import Link
@@ -989,10 +989,70 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.one("SELECT alias FROM cases WHERE id=1")[0], "")
         self.assertEqual(self.one("SELECT alias FROM cases WHERE id=2")[0], "Иванов Иван Иванович")
         await self.flush()
-        cards = [x["text"] for x in self.api.calls("sendMessage") if x["chat_id"] == TEAM]
-        self.assertIn("Без имени", cards[0])
-        self.assertIn("Иванов Иван Иванович", cards[1])
-        self.assertNotIn("demo_user", "".join(cards))
+        cards = [x for x in self.api.calls("sendMessage") if x["chat_id"] == TEAM]
+        self.assertIn("Без имени", cards[0]["text"])
+        self.assertIn("Иванов Иван Иванович", cards[1]["text"])
+        self.assertNotIn("demo_user", str(cards))
+        self.assertNotIn("contact:", str(cards[0]["reply_markup"]))
+        self.assertIn("contact:2", str(cards[1]["reply_markup"]))
+        with patch.object(self.api, "get_chat") as get_chat:
+            await self.update("/start contact_1", ADMIN)
+            self.assertIn("неактуальна", self.screen(ADMIN)["text"])
+            get_chat.assert_not_called()
+
+    async def test_author_contact_uses_current_telegram_profile_and_checks_access(self):
+        await self.ticket_with_history(2)
+        card = Outbox(self.db).card(TEAM, 1)
+        await self.update(":contact:1", STUDENT, TEAM, source=card)
+        self.assert_denied(f"tg://user?id={ADMIN}")
+        await self.update(":contact:1", ADMIN, TEAM, source=card)
+        self.assertEqual(
+            self.api.calls("answerCallbackQuery")[-1]["url"], "https://t.me/demo?start=contact_1"
+        )
+        await self.update("/start history_1", ADMIN)
+        self.assertIn("https://t.me/demo?start=contact_1", str(self.screen(ADMIN)))
+        info = ChatFullInfo.model_validate(
+            {
+                "id": STUDENT,
+                "type": "private",
+                "username": "latest_handle",
+                "accent_color_id": 0,
+                "max_reaction_count": 0,
+                "accepted_gift_types": dict.fromkeys(
+                    (
+                        "unlimited_gifts",
+                        "limited_gifts",
+                        "unique_gifts",
+                        "premium_subscription",
+                        "gifts_from_channels",
+                    ),
+                    False,
+                ),
+            }
+        )
+        with patch.object(self.api, "get_chat", return_value=info) as get_chat:
+            await self.update("/start contact_1", STUDENT)
+            self.assertIn("Недостаточно прав", self.screen(STUDENT)["text"])
+            get_chat.assert_not_called()
+            await self.update("/start contact_1", ADMIN)
+            get_chat.assert_awaited_once_with(STUDENT)
+            self.assertIn("https://t.me/latest_handle", str(self.screen(ADMIN)))
+            self.assertNotIn("https://t.me/demo_user", str(self.screen(ADMIN)))
+            get_chat.return_value = info.model_copy(update={"username": None})
+            await self.update("/start contact_1", ADMIN)
+            self.assertIn(f"tg://user?id={STUDENT}", str(self.screen(ADMIN)))
+            get_chat.return_value = info.model_copy(update={"username": None, "has_private_forwards": True})
+            await self.update("/start contact_1", ADMIN)
+            self.assertIn("ограничил доступ", self.screen(ADMIN)["text"])
+            self.assertNotIn("tg://user", str(self.screen(ADMIN)))
+            get_chat.side_effect = TelegramBadRequest(GetChat(chat_id=STUDENT), "chat not found")
+            await self.update("/start contact_1", ADMIN)
+            self.assertIn("Ответить можно через бота", self.screen(ADMIN)["text"])
+        await self.update(":close:1", ADMIN, TEAM, source=card)
+        await self.flush()
+        edit = self.api.calls("editMessageReplyMarkup")[-1]
+        self.assertIn("contact:1", str(edit["reply_markup"]))
+        self.assertIn("Закрыто", str(edit["reply_markup"]))
 
     async def test_overflow_clips_only_preview_and_replaces_text(self):
         await self.update("Первый текст")

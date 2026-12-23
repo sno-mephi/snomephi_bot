@@ -14,6 +14,7 @@ from aiogram.exceptions import (
 )
 from aiohttp import ClientError
 
+from sno.application.access import Access
 from sno.domain import AccessDenied, Unavailable
 from sno.legacy.store import migrated
 from sno.sqlite.database import setting, transaction
@@ -22,6 +23,7 @@ from sno.sqlite.publications import Publications
 from sno.sqlite.roles import Directory
 from sno.sqlite.tickets import Tickets
 from sno.telegram.api import METHODS, NETWORK_ERRORS
+from sno.telegram.contacts import contact_case
 from sno.telegram.context import publish_due, queue
 from sno.telegram.exports import send_export
 from sno.telegram.history import for_delivery
@@ -92,6 +94,11 @@ async def deliver(db, bot: Bot, job, team, *, owner: int = 0):
             history = params.get("history")
             if history is not None:
                 for_delivery(Directory(db, owner), chat, history)
+            if (number := params.get("profile")) is not None:
+                if chat <= 0:
+                    raise Unavailable
+                access = Access(Directory(db, owner).member(chat).roles)
+                contact_case(Tickets(db), access, number)
             message_id = await show(bot, outbox, chat, params)
         elif method == "export":
             history = job["ticket"]

@@ -86,7 +86,7 @@ class StudentTickets:
         if expected_count is not None and len(drafts) != expected_count:
             raise Unavailable
         self.store.submit(number, self.now)
-        return ticket, drafts
+        return self.store.get(number), drafts
 
     def discard(self, number: int):
         self.owned(number)

@@ -4,9 +4,11 @@ from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemo
 from aiogram.utils.formatting import BlockQuote, Bold
 
 from sno.application.access import Role
-from sno.domain import Dialog, Unavailable
+from sno.domain import Dialog, Ticket, Unavailable
 from sno.presentation import short, summary
+from sno.sqlite.tickets import Tickets
 from sno.telegram.api import keyboard
+from sno.telegram.contacts import has_contact
 from sno.telegram.context import HOME, Context, queue
 from sno.telegram.formatting import formatted, labeled
 
@@ -37,13 +39,18 @@ def pause(ctx: Context):
     )
 
 
-def controls(num: int, *, closed=False, responder="", assigned=False):
+def controls(case: Ticket, *, closed=False, responder="", assigned=False):
+    num = case.id
+    contact = [("Профиль автора", f"contact:{num}")] if has_contact(case) else []
     if closed:
-        return [[(f"✓ Закрыто · История №{num}", f"thread:{num}")]]
+        return [[(f"✓ Закрыто · История №{num}", f"thread:{num}"), *contact]]
     title = f"💬 Отвечает {short(responder, 24)}" if responder else "💬 Ответить"
     if assigned and not responder:
         title = "💬 Продолжить в личке"
-    return [[(title, f"talk:{num}", "primary")], [("История", f"thread:{num}"), ("Закрыть", f"close:{num}")]]
+    return [
+        [(title, f"talk:{num}", "primary")],
+        [("История", f"thread:{num}"), *contact, ("Закрыть", f"close:{num}")],
+    ]
 
 
 def release_responder(store, outbox, team: int, person: int):
@@ -69,10 +76,11 @@ def update_card(ctx: Context, num: int, **status):
 def refresh_card(outbox, team, num, **status):
     message = outbox.card(team, num)
     if message:
+        case = Tickets(outbox.db).get(num)
         outbox.enqueue(
             team,
             "editMessageReplyMarkup",
-            {"message_id": message, "reply_markup": keyboard(*controls(num, **status))},
+            {"message_id": message, "reply_markup": keyboard(*controls(case, **status))},
         )
 
 

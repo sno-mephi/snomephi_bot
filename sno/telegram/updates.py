@@ -23,6 +23,7 @@ from sno.sqlite.publications import Publications
 from sno.sqlite.roles import Directory
 from sno.sqlite.tickets import Tickets
 from sno.telegram.api import NETWORK_ERRORS
+from sno.telegram.contacts import CONTACT_START, contact_case, lookup, show_author
 from sno.telegram.content import TooLarge, content, download
 from sno.telegram.context import DEAD, HOME, Context, denial, queue
 from sno.telegram.dialogs import release_responder
@@ -182,7 +183,7 @@ class Receiver:
             logger.warning("Callback acknowledgement failed: %s", type(exc).__name__)
             if ctx.redirect:
                 argument = ctx.redirect.partition("?start=")[2]
-                command = f"/start {argument}" if argument.startswith("history_") else "/chat"
+                command = "/chat" if argument.startswith("talk_") else f"/start {argument}"
                 with contextlib.suppress(*NETWORK_ERRORS):
                     await bot.answer_callback_query(
                         query.id, text=f"Откройте личный чат с ботом и отправьте {command}."
@@ -209,6 +210,16 @@ class Receiver:
                     ctx.deny()
                 return
         elif chat != user:
+            return
+        elif match := CONTACT_START.fullmatch((message.text or "").strip()):
+            number = int(match[1])
+            access = Access(self.directory.member(user).roles)
+            profile = None
+            with contextlib.suppress(AccessDenied, Unavailable):
+                case = contact_case(Tickets(self.db), access, number)
+                profile = await lookup(bot, case.person)
+            with self.dialog(event_update, message.from_user, chat, after=message.message_id) as ctx:
+                show_author(ctx, number, profile)
             return
         elif message.users_shared:
             with self.dialog(event_update, message.from_user, chat, after=message.message_id) as ctx:

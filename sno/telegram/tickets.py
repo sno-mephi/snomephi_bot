@@ -1,5 +1,6 @@
 from sno.domain import Unavailable
 from sno.presentation import stamp
+from sno.telegram.contacts import contact_case, contact_link
 from sno.telegram.context import HOME, Context, queue
 from sno.telegram.dialogs import (
     controls,
@@ -43,7 +44,7 @@ def submit(ctx: Context, num: int, version: int):
         if not original
         else f"↪ №{num} · {case.alias or 'Без имени'}"
     )
-    rows = controls(num, assigned=bool(case.assigned)) if not original else []
+    rows = controls(case, assigned=bool(case.assigned)) if not original else []
     first, *rest = drafts
     combined = labeled(first.payload, heading)
     if combined is None:
@@ -122,6 +123,10 @@ def team_action(ctx: Context, action, num):
         return inbox(ctx, num)
     if action == "talk":
         return invite(ctx, num)
+    if action == "contact":
+        contact_case(ctx.staff.store, ctx.access, num)
+        ctx.redirect = contact_link(ctx.username, num)
+        return
     if action == "drop":
         ctx.staff.cancel_reply(num)
         return finish_reply(ctx, "Ответ отменён")

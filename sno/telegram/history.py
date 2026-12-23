@@ -6,6 +6,7 @@ from sno.domain import Ticket, Unavailable
 from sno.presentation import filename, short, summary
 from sno.sqlite.roles import Directory
 from sno.sqlite.tickets import Tickets
+from sno.telegram.contacts import contact_link, has_contact
 from sno.telegram.context import HOME, Context, message_body
 
 
@@ -54,6 +55,8 @@ def show_page(ctx: Context, case: Ticket, page: Page):
     if page.total > 1:
         rows.append(controls(num, page))
     rows.append([("📥 Скачать историю · HTML", f"export:{num}")])
+    if ctx.access.allows(Role.MODERATOR) and has_contact(case):
+        rows.append([("Профиль автора", contact_link(ctx.username, num))])
     if case.person == ctx.user:
         rows.append([(f"‹ К обращению №{num}", f"case:{num}")])
     else:
