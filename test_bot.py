@@ -116,6 +116,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     def one(self, sql, *params):
         return self.db.execute(sql, params).fetchone()
 
+    def existing_users_without_subscriptions(self, *users):
+        self.db.executemany(
+            "INSERT INTO people(id,created,alias) VALUES (?,?,NULL)", ((user, now()) for user in users)
+        )
+
     def raw_update(self, content, user=STUDENT, chat=None, ref=None, source=None):
         self.seq += 1
         actor = {
@@ -177,6 +182,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
             await deliver(self.db, self.api, job, TEAM, owner=self.receiver.owner)
 
     async def test_poll_accepts_batch_before_validation_and_quarantines_only_bad_message(self):
+        self.existing_users_without_subscriptions(STUDENT, 33)
         worker = Incoming(self.receiver)
         bad = self.raw_update("Закрытый текст")
         del bad["message"]["message_id"]
@@ -219,6 +225,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM incoming"))
 
     async def test_ingress_storage_error_and_restart_before_effects(self):
+        self.existing_users_without_subscriptions(STUDENT, 33)
         item = self.raw_update(":toggle:2")
         other = self.raw_update(":toggle:1", 33)
         batch = [(STUDENT, item), (33, other)]
@@ -241,6 +248,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.inbox.offset(now()), 3)
 
     async def test_effects_and_ack_rollback_together_then_retry_once(self):
+        self.existing_users_without_subscriptions(STUDENT)
         item = self.raw_update(":toggle:2")
         inbox = self.receiver.inbox
         inbox.store([(STUDENT, item)], now())
@@ -261,6 +269,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.one("SELECT count(*) FROM queue")[0], 1)
 
     async def test_concurrent_file_download_preserves_order_without_blocking_another_chat(self):
+        self.existing_users_without_subscriptions(STUDENT, 33)
         worker = Incoming(self.receiver)
         items = [self.raw_update(DOC), self.raw_update(":toggle:1"), self.raw_update(":toggle:2", 33)]
         worker.inbox.store([(chat_id(item), item) for item in items], now())
@@ -352,6 +361,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.one("SELECT status FROM queue")[0], "done")
 
     async def test_alert_rate_limit_and_rollback_on_repeated_failure(self):
+        self.existing_users_without_subscriptions(STUDENT, 33, ADMIN)
         worker = Incoming(self.receiver)
         self.db.execute("""CREATE TRIGGER broken_input BEFORE INSERT ON subscriptions
             BEGIN SELECT RAISE(FAIL,'sensitive error'); END""")
@@ -370,6 +380,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Изолировано за 7 дней — 2", self.screen(ADMIN)["text"])
 
     async def test_parallel_chat_burst_processes_each_callback_once(self):
+        self.existing_users_without_subscriptions(*range(100, 112))
         worker = Incoming(self.receiver)
         batch = []
         for index in range(120):
@@ -460,7 +471,51 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM posts"))
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE chat=-9876"))
 
+    async def test_new_users_follow_every_existing_topic_without_fake_manual_actions(self):
+        self.db.execute("INSERT INTO topics(id,title) VALUES(37,'Астрофизика')")
+        for user, first in ((STUDENT, "/start"), (33, "/subscriptions"), (44, "Мой вопрос")):
+            await self.update(first, user)
+            self.assertEqual(self.one("SELECT count(*) FROM subscriptions WHERE person=?", user)[0], 21)
+            self.assertTrue(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=37", user))
+        self.assertIn("21 из 21", self.screen(33)["text"])
+        await self.update(":topics:0:2", 33)
+        self.assertEqual(self.button_named("✓ Астрофизика", 33), ":toggle:37:2")
+        self.assertFalse(self.one("SELECT 1 FROM audit_events WHERE action='subscribe'"))
+        posts = Publications(self.db)
+        post = posts.create(ADMIN, {"text": "Анонс"}, None)
+        posts.toggle_topic(post, 1)
+        posts.toggle_topic(post, 37)
+        self.assertCountEqual(posts.subscribers(post), [STUDENT, 33, 44])
+
+    async def test_defaults_do_not_reset_choices_on_restart_or_unblock(self):
+        await self.update("/subscriptions")
+        await self.update(self.button("toggle:1:"))
+        await self.update("/start", 33)
+        await self.update(":mute", 33)
+        await self.update(self.button("unsub:", 33), 33)
+        self.db.execute("UPDATE people SET blocked=1")
+        initialize(self.db, 999, TEAM)
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo")
+        for user, expected in ((STUDENT, 19), (33, 0)):
+            await self.update("/start", user)
+            await self.update("/subscriptions", user)
+            self.assertIn(f"{expected} из 20", self.screen(user)["text"])
+            self.assertFalse(self.one("SELECT 1 FROM subscriptions WHERE person=? AND topic=1", user))
+            self.assertEqual(self.one("SELECT blocked FROM people WHERE id=?", user)[0], 0)
+
+    async def test_failed_registration_does_not_leave_partial_subscriptions(self):
+        self.db.execute("""CREATE TRIGGER stop_defaults BEFORE INSERT ON subscriptions WHEN NEW.topic=10
+                         BEGIN SELECT RAISE(FAIL,'interrupted'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            await self.update("/start")
+        self.assertFalse(self.one("SELECT 1 FROM people"))
+        self.assertFalse(self.one("SELECT 1 FROM subscriptions"))
+        self.db.execute("DROP TRIGGER stop_defaults")
+        await Incoming(self.receiver).step(self.api)
+        self.assertEqual(self.one("SELECT count(*) FROM subscriptions WHERE person=?", STUDENT)[0], 20)
+
     async def test_subscription_grid_and_safe_unsubscribe(self):
+        self.existing_users_without_subscriptions(STUDENT)
         await self.update("/subscriptions")
         grid = self.screen()["reply_markup"]["inline_keyboard"]
         self.assertEqual([len(row) for row in grid[:5]], [2] * 5)
@@ -492,6 +547,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.one("SELECT topic FROM subscriptions")[0], 2)
 
     async def test_seed_topics_preserves_existing_ids_and_custom_subscriptions(self):
+        self.existing_users_without_subscriptions(STUDENT)
         self.db.execute("DELETE FROM topics WHERE id>10")
         self.db.execute("INSERT INTO topics VALUES (11,'Астрофизика'),(12,'стажировки'),(13,'Экскурсии')")
         await self.update(":toggle:11")
@@ -510,6 +566,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.one("SELECT count(*) FROM topics")[0], 21)
 
     async def test_quick_schedule_requires_confirmation_and_survives_restart(self):
+        self.existing_users_without_subscriptions(STUDENT, ADMIN)
         start = int(dt.datetime(2030, 12, 31, 23, 30, tzinfo=MOSCOW).timestamp())
         with patch("sno.telegram.updates.time.time", return_value=start):
             await self.update("/post", ADMIN)
@@ -641,6 +698,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("scheduled:3", str(self.screen(ADMIN)))
 
     async def test_post_with_entities_and_button_schedule(self):
+        self.existing_users_without_subscriptions(STUDENT, 33, ADMIN)
         await self.update(":toggle:1")
         await self.update(":toggle:1", 33)
         await self.update("/post", ADMIN)
@@ -747,8 +805,11 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update("/week")
         await self.update("/news")
         await self.update(":read:1")
-        self.assertEqual(
-            self.one("SELECT count(*) FROM queue WHERE chat=? AND payload LIKE '%текущей%'", STUDENT)[0], 2
+        deliveries = self.db.execute(
+            "SELECT method,post FROM queue WHERE chat=? AND payload LIKE '%текущей%'", (STUDENT,)
+        )
+        self.assertCountEqual(
+            [tuple(row) for row in deliveries], [("sendMessage", 1), ("screen", None), ("screen", None)]
         )
         await self.update(":remove:1", ADMIN)
         self.assertEqual(Publications(self.db).get(1).status, "sent")
@@ -820,6 +881,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='failed'"))
 
     async def test_audience_combines_pages_and_checks_remaining_subscriptions(self):
+        self.existing_users_without_subscriptions(STUDENT, 33, 44, 55, ADMIN)
         for person, selected in ((STUDENT, (1, 13)), (33, (13,)), (44, (1,)), (55, (2,))):
             for topic in selected:
                 await self.update(f":toggle:{topic}", person)
@@ -2225,6 +2287,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.screen()["text"], "Неделя")
 
     async def test_legacy_posts_timers_drafts_and_existing_subscriptions(self):
+        self.existing_users_without_subscriptions(STUDENT)
         await self.update(":toggle:1")
         migration = self.versions()
         await self.register_legacy()
@@ -2315,6 +2378,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_real_json_layout_and_explicit_opt_out(self):
+        self.existing_users_without_subscriptions(STUDENT)
         await self.update(":toggle:9")
         folder = self.directory / "db_test"
         folder.mkdir()

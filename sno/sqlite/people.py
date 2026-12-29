@@ -12,12 +12,17 @@ class People:
         return bool(self.db.execute("SELECT 1 FROM people WHERE id=? AND blocked=0", (user,)).fetchone())
 
     def start(self, user, now):
-        self.db.execute(
-            """INSERT INTO people(id,created,alias) VALUES (?,?,NULL)
-                         ON CONFLICT(id) DO UPDATE SET blocked=0""",
-            (user, now),
-        )
-        return self.db.execute("SELECT state FROM people WHERE id=?", (user,)).fetchone()[0]
+        existing = self.db.execute(
+            "UPDATE people SET blocked=0 WHERE id=? RETURNING state", (user,)
+        ).fetchone()
+        if existing is not None:
+            return existing["state"]
+
+        # Registration and defaults share the incoming update's transaction.
+        # An empty selection on an existing profile is a valid opt-out.
+        self.db.execute("INSERT INTO people(id,created,alias) VALUES (?,?,NULL)", (user, now))
+        self.db.execute("INSERT INTO subscriptions(person,topic) SELECT ?,id FROM topics", (user,))
+        return ""
 
     def save_state(self, user, state):
         self.db.execute("UPDATE people SET state=? WHERE id=?", (state, user))
