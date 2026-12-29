@@ -34,7 +34,7 @@ def scheduled_list(ctx: Context, page: int):
         *rows,
         nav,
         [("✍️ Создать пост", "newpost")],
-        [("‹ Редакция", "admin")],
+        [("‹ Управление", "admin")],
     )
 
 

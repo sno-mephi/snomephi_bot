@@ -1,36 +1,110 @@
 import datetime as dt
 
-from aiogram.utils.formatting import Bold
+from aiogram.utils.formatting import BlockQuote, Bold
 
+from sno.application.access import Role, describe_roles
+from sno.application.commands import POST_DRAFT, QUESTION_DRAFT
 from sno.domain import Post
 from sno.presentation import MOSCOW, stamp
 from sno.telegram.context import HOME, Context, link_rows
+from sno.telegram.dialogs import close_button, undo_row
 from sno.telegram.formatting import formatted
 from sno.telegram.signatures import signature
 
 TOPICS_PER_PAGE = 10
 
 
-def menu(ctx: Context):
+def menu(ctx: Context, *, welcome=False):
     ctx.state_to()
-    dialog = ctx.conversations.active()
-    name = signature(ctx) or "Без имени"
-    uses_profile = ctx.people.alias(ctx.user) is None
-    details = "Напишите вопрос прямо сюда. Перед отправкой его можно проверить."
-    if dialog:
-        details = f"Диалог №{dialog.ticket} на паузе."
-    elif uses_profile:
-        details += "\n\nМожно оставить имя из Telegram, указать ФИО или задать вопрос без имени."
+    items = ctx.conversations.page()
+    heading = "СНО НИЯУ МИФИ" if welcome else "Главное меню"
+    actions = []
+    hint = "Напишите вопрос сюда. Перед отправкой его можно проверить."
+    if len(items) == 1:
+        dialog = items[0]
+        num = dialog.ticket
+        actions = [(f"💬 Вернуться к №{num}", f"resume:{num}", "primary"), close_button(dialog)]
+        hint = BlockQuote(
+            Bold(f"Открыто обращение №{num}"), "\nЕсли написать сюда, получится черновик нового вопроса."
+        )
+    elif items:
+        actions = [("💬 Выбрать диалог", "chats", "primary")]
+        hint = BlockQuote(
+            Bold("Открыто несколько обращений"),
+            "\nЗдесь можно написать новый вопрос. Перед отправкой его можно проверить.",
+        )
+    elif welcome and ctx.people.alias(ctx.user) is None:
+        hint += "\n\nВ профиле можно указать ФИО, оставить имя из Telegram или писать без имени."
+    last = [("ℹ️ О СНО", "about")]
+    if ctx.access.roles:
+        last.append(("⚙️ Управление СНО", "admin"))
     ctx.say(
-        formatted(Bold("СНО НИЯУ МИФИ"), "\n\n", details, "\n\nПодпись к вопросам · ", name),
-        [("💬 Продолжить", f"resume:{dialog.ticket}", "primary"), ("Завершить", f"end:{dialog.ticket}")]
-        if dialog
-        else [],
-        [("👤 Указать имя или ФИО" if uses_profile else "👤 Изменить имя", "name")],
-        [("💬 Задать вопрос", "ask"), ("Мои обращения", "mine")],
-        [("📅 Афиша недели", "week"), ("Новости", "feed")],
-        [("🔔 Подписки", "subs"), ("О СНО", "about")],
-        [("✍️ Редакция", "admin")] if ctx.access.roles else [],
+        formatted(Bold(heading), "\n\n", hint),
+        actions,
+        undo_row(ctx),
+        [("✏️ Задать вопрос", "ask"), ("📋 Мои обращения", "mine")],
+        [("📅 Афиша недели", "week"), ("📰 Новости", "feed")],
+        [("🔔 Подписки", "subs"), ("👤 Профиль", "account")],
+        last,
+    )
+
+
+def account(ctx: Context):
+    ctx.state_to()
+    roles = "Владелец" if ctx.access.allows(Role.OWNER) else describe_roles(ctx.access.roles)
+    ctx.say(
+        formatted(
+            Bold("Профиль"),
+            "\n\nПодпись к вопросам · ",
+            signature(ctx) or "Без имени",
+            "\nПрава · ",
+            roles,
+            "\n\nПодпись можно изменить перед отправкой вопроса.",
+        ),
+        [("Изменить имя или ФИО", "name")],
+        [("👥 Команда и права", "team")] if ctx.access.allows(Role.ADMIN) else [],
+        HOME,
+    )
+
+
+def help_menu(ctx: Context):
+    items = ctx.conversations.page()
+    rows = []
+    if ctx.state.startswith("held:"):
+        # Keep the pending review accessible without losing the user's attachments.
+        _, number, last = ctx.state.split(":")
+        hint = f"Ответ в №{number} ещё не отправлен. Подтвердите отправку или отмените её через /cancel."
+        rows.append([("Отправить и продолжить", f"release:{number}:{last}", "primary")])
+    elif ctx.state.partition(":")[0] in POST_DRAFT | QUESTION_DRAFT:
+        hint = "Черновик сохранён. /preview — проверить его, /cancel — выйти без отправки."
+    else:
+        ctx.state_to()
+        if len(items) == 1:
+            dialog = items[0]
+            hint = (
+                f"Обращение №{dialog.ticket} открыто. Переписка приостановлена. "
+                "Чтобы закончить разговор для обоих, закройте обращение. История сохранится."
+            )
+            rows.append([("💬 Продолжить", f"resume:{dialog.ticket}", "primary"), close_button(dialog)])
+        elif items:
+            hint = "Отправка приостановлена. Выберите обращение, чтобы продолжить переписку или закрыть его."
+            rows.append([("💬 Выбрать диалог", "chats", "primary")])
+        else:
+            hint = "Напишите вопрос или пришлите файл. Перед отправкой можно проверить текст и подпись."
+    if ctx.access.allows(Role.ADMIN):
+        rows.append([("👥 Команда и права", "team")])
+    elif ctx.access.roles:
+        rows.append([("⚙️ Управление СНО", "admin")])
+    ctx.say(
+        formatted(
+            Bold("Помощь"),
+            "\n\n",
+            hint,
+            "\n\n/ask — новый вопрос\n/my — обращения и история\n/menu — главное меню",
+        ),
+        *rows,
+        undo_row(ctx),
+        HOME,
     )
 
 

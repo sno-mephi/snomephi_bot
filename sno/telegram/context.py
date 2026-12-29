@@ -34,6 +34,8 @@ def message_body(payload, rows):
 
 
 def queue(outbox, chat, payload, rows=(), *, ticket=None, post=None, reply=None):
+    if ticket and chat > 0:
+        People(outbox.db).guard_other_dialog(chat, ticket)
     params = message_body(payload, rows)
     method, _ = render(params)
     if reply:
@@ -113,9 +115,11 @@ class Context:
     def private(self):
         return self.chat == self.user and self.user > 0
 
-    def say(self, text, *rows, ticket=None):
+    def say(self, text, *rows, ticket=None, moderator_only=False):
         if self.private:
-            self.outbox.show(self.chat, message_body(text, rows), self.after, self.source)
+            self.outbox.show(
+                self.chat, message_body(text, rows), self.after, self.source, moderator_only=moderator_only
+            )
         else:
             queue(self.outbox, self.chat, text, rows, ticket=ticket)
 

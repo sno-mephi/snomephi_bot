@@ -14,7 +14,7 @@ from aiogram.exceptions import (
 )
 from aiohttp import ClientError
 
-from sno.application.access import Access
+from sno.application.access import Access, Role
 from sno.application.reporting import ReportLimit
 from sno.domain import AccessDenied, Unavailable
 from sno.legacy.store import migrated
@@ -105,6 +105,8 @@ async def deliver(db, bot: Bot, job, team, *, owner: int = 0):
     try:
         params = json.loads(job["payload"])
         if method == "screen":
+            if params.get("moderator_only"):
+                Access(Directory(db, owner).member(chat).roles).require(Role.MODERATOR)
             history = params.get("history")
             if history is not None:
                 for_delivery(Directory(db, owner), chat, history)

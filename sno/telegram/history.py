@@ -57,10 +57,20 @@ def show_page(ctx: Context, case: Ticket, page: Page):
     rows.append([("📥 Скачать историю · HTML", f"export:{num}")])
     if ctx.access.allows(Role.MODERATOR) and has_contact(case):
         rows.append([(AUTHOR_BUTTON, contact_link(ctx.username, num))])
+    dialog = ctx.conversations.for_ticket(num)
+    if dialog and ctx.user in (dialog.student, dialog.responder):
+        rows.append([(f"💬 Вернуться к №{num}", f"resume:{num}", "primary")])
+    elif (
+        case.person != ctx.user
+        and ctx.access.allows(Role.MODERATOR)
+        and case.status != "closed"
+        and not case.assigned
+    ):
+        rows.append([("💬 Ответить", f"respond:{num}", "primary")])
     if case.person == ctx.user:
         rows.append([(f"‹ К обращению №{num}", f"case:{num}")])
     else:
-        rows.append(HOME)
+        rows.append([("‹ Очередь", "inbox"), *HOME])
     display(ctx, num, "\n\n".join(lines), rows)
 
 

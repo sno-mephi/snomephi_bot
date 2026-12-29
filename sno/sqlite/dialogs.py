@@ -4,6 +4,9 @@ from sno.domain import Dialog
 from sno.sqlite.database import encode
 from sno.sqlite.tickets import entry
 
+WITH_VERSION = """SELECT d.*,coalesce(v.version,0) AS version
+                  FROM dialogs d LEFT JOIN dialog_versions v ON v.ticket=d.ticket"""
+
 
 class Dialogs:
     def __init__(self, db: Connection):
@@ -18,20 +21,45 @@ class Dialogs:
         ).fetchone()
         return row[0] if row else None
 
-    def active(self, person):
+    def page(self, person, offset, limit):
+        rows = self.db.execute(
+            WITH_VERSION
+            + """ JOIN cases c ON c.id=d.ticket
+               WHERE d.student=? OR d.responder=? ORDER BY c.updated DESC,d.ticket DESC
+               LIMIT ? OFFSET ?""",
+            (person, person, limit, offset),
+        )
+        return [Dialog(**row) for row in rows]
+
+    def allow_undo(self, ticket, actor, token, now, expires):
+        self.db.execute("DELETE FROM dialog_undo WHERE expires<=?", (now,))
+        self.db.execute("INSERT INTO dialog_undo VALUES (?,?,?,?)", (ticket, actor, token, expires))
+
+    def recent_close(self, actor, now):
         row = self.db.execute(
-            "SELECT * FROM dialogs WHERE student=? OR responder=?", (person, person)
+            "SELECT ticket,token FROM dialog_undo WHERE actor=? AND expires>? ORDER BY expires DESC,token DESC LIMIT 1",
+            (actor, now),
         ).fetchone()
-        return Dialog(**row) if row else None
+        return (row["ticket"], row["token"]) if row else None
+
+    def consume_undo(self, ticket, actor, token, now):
+        return bool(
+            self.db.execute(
+                "DELETE FROM dialog_undo WHERE ticket=? AND actor=? AND token=? AND expires>?",
+                (ticket, actor, token, now),
+            ).rowcount
+        )
 
     def for_ticket(self, ticket):
-        row = self.db.execute("SELECT * FROM dialogs WHERE ticket=?", (ticket,)).fetchone()
+        row = self.db.execute(WITH_VERSION + " WHERE d.ticket=?", (ticket,)).fetchone()
         return Dialog(**row) if row else None
 
     def start(self, dialog):
         self.db.execute(
-            "INSERT INTO dialogs VALUES (?,?,?)", (dialog.ticket, dialog.student, dialog.responder)
+            "INSERT INTO dialogs VALUES (?,?,?)",
+            (dialog.ticket, dialog.student, dialog.responder),
         )
+        self.db.execute("INSERT INTO dialog_versions VALUES (?,?)", (dialog.ticket, dialog.version))
         self.db.execute("DELETE FROM invitations WHERE ticket=?", (dialog.ticket,))
 
     def finish(self, ticket):
@@ -83,20 +111,21 @@ class Dialogs:
         """Keep the conversation history. Remove undelivered private copies and stale replies."""
         self.db.execute("DELETE FROM invitations WHERE member=?", (person,))
         self.db.execute("DELETE FROM entries WHERE author=? AND draft=1 AND side='team'", (person,))
-        dialog = self.active(person)
-        if dialog and dialog.responder == person:
+        dialogs = [Dialog(**row) for row in self.db.execute(WITH_VERSION + " WHERE d.responder=?", (person,))]
+        self.db.execute(
+            "DELETE FROM dialog_undo WHERE ticket IN (SELECT id FROM cases WHERE assigned=?)", (person,)
+        )
+        for dialog in dialogs:
             self.db.execute(
                 """UPDATE queue SET status='skipped' WHERE status='ready'
                 AND chat=? AND ticket=?""",
                 (person, dialog.ticket),
             )
             self.finish(dialog.ticket)
-        else:
-            dialog = None
         rows = self.db.execute(
             """UPDATE cases SET assigned=NULL,
             status=CASE WHEN status='working' THEN 'open' ELSE status END
             WHERE assigned=? AND status<>'closed' RETURNING id""",
             (person,),
         ).fetchall()
-        return dialog, [row[0] for row in rows]
+        return dialogs, [row[0] for row in rows]

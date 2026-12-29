@@ -20,10 +20,9 @@ class CommandScopes:
                 UNION SELECT person FROM command_scopes
                 UNION SELECT id FROM people WHERE id IN ({params})
             )
-            SELECT p.id,p.state,d.ticket IS NOT NULL AS dialog, s.person IS NOT NULL AS managed,
+            SELECT p.id,p.state,EXISTS(SELECT 1 FROM dialogs d WHERE d.student=u.id OR d.responder=u.id) AS dialog, s.person IS NOT NULL AS managed,
                    coalesce(staff.roles,0) AS roles
             FROM users u JOIN people p ON p.id=u.id
-            LEFT JOIN dialogs d ON d.student=u.id OR d.responder=u.id
             LEFT JOIN staff ON staff.person=u.id
             LEFT JOIN command_scopes s ON s.person=u.id
             WHERE p.blocked=0

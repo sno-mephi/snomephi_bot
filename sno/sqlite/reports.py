@@ -20,6 +20,7 @@ ACTIONS = {
     "ticket_take": "Обращение взято в работу",
     "ticket_begin": "Диалог начат",
     "ticket_reply": "Ответ подтверждён",
+    "ticket_reopen": "Закрытие отменено",
     "ticket_close": "Обращение закрыто",
     "ticket_requeue": "Обращение возвращено в очередь",
     "contact_request": "Нажатие «Автор»",
@@ -301,7 +302,7 @@ class Reports:
                     (ACTIONS[action], count, unique)
                     for action, count, unique in self.query(
                         """SELECT action,count(*),count(DISTINCT target) FROM audit_events WHERE occurred>=?
-                   AND occurred<? AND action IN ('ticket_take','ticket_begin','ticket_close','ticket_requeue')
+                   AND occurred<? AND action IN ('ticket_take','ticket_begin','ticket_close','ticket_reopen','ticket_requeue')
                    GROUP BY action ORDER BY action""",
                         self.start,
                         self.end,
@@ -431,7 +432,7 @@ class Reports:
                           a.action,a.target,a.outcome,
                           CASE WHEN c.person=a.actor THEN 'Автор обращения' ELSE a.detail END
                    FROM audit_events a LEFT JOIN cases c
-                     ON a.target=c.id AND a.action IN ('ticket_close','history_export')
+                     ON a.target=c.id AND a.action IN ('ticket_close','ticket_reopen','history_export')
                    WHERE a.occurred>=? AND a.occurred<? AND a.action NOT IN ('subscribe','unsubscribe')
                      AND NOT (a.action='history_export' AND c.person IS a.actor)
                    UNION ALL

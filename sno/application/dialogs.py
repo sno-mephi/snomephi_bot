@@ -10,7 +10,10 @@ from sno.domain import AlreadyAssigned, Dialog, Entry, Status, Ticket, Unavailab
 class DialogStore(Protocol):
     def invite(self, member: int, ticket: int, expires: int) -> None: ...
     def invited(self, member: int, now: int) -> int | None: ...
-    def active(self, person: int) -> Dialog | None: ...
+    def page(self, person: int, offset: int, limit: int) -> list[Dialog]: ...
+    def allow_undo(self, ticket: int, actor: int, token: int, now: int, expires: int) -> None: ...
+    def recent_close(self, actor: int, now: int) -> tuple[int, int] | None: ...
+    def consume_undo(self, ticket: int, actor: int, token: int, now: int) -> bool: ...
     def for_ticket(self, ticket: int) -> Dialog | None: ...
     def start(self, dialog: Dialog) -> None: ...
     def finish(self, ticket: int) -> None: ...
@@ -24,8 +27,8 @@ class OwnQuestion(Exception):
     pass
 
 
-class Busy(Exception):
-    pass
+UNDO_SECONDS = 30
+PAGE_SIZE = 8
 
 
 @dataclass(frozen=True)
@@ -35,16 +38,17 @@ class Conversations:
     user: int
     now: int
 
-    def active(self) -> Dialog | None:
-        return self.store.active(self.user)
+    def page(self, page: int = 0) -> list[Dialog]:
+        return self.store.page(self.user, page * PAGE_SIZE, PAGE_SIZE + 1)
 
     def for_ticket(self, number: int) -> Dialog | None:
         return self.store.for_ticket(number)
 
     def require(self, number: int) -> Dialog:
-        dialog = self.active()
-        if not dialog or dialog.ticket != number:
+        dialog = self.for_ticket(number)
+        if not dialog:
             raise Unavailable
+        dialog.peer(self.user)
         return dialog
 
     def check_available(self, number: int) -> Ticket:
@@ -54,10 +58,6 @@ class Conversations:
             raise OwnQuestion
         if case.assigned and case.assigned != self.user:
             raise AlreadyAssigned
-        for person in (case.person, self.user):
-            dialog = self.store.active(person)
-            if dialog and dialog.ticket != number:
-                raise Busy
         return case
 
     def invite(self, number: int):
@@ -69,11 +69,11 @@ class Conversations:
             raise Unavailable
         return self.check_available(number)
 
-    def begin(self, number: int) -> Dialog:
+    def begin(self, number: int, version: int) -> Dialog:
         case = self.preview(number)
         if self.for_ticket(number):
             raise AlreadyAssigned
-        dialog = Dialog(number, case.person, self.user)
+        dialog = Dialog(number, case.person, self.user, version)
         self.store.start(dialog)
         self.tickets.change_status(number, Status.WORKING, self.now, self.user)
         return dialog
@@ -99,8 +99,23 @@ class Conversations:
         self.store.release(dialog, self.user, self.now)
         return dialog, items
 
-    def finish(self, number: int) -> Dialog:
+    def finish(self, number: int, version: int, token: int) -> Dialog:
         dialog = self.require(number)
+        if dialog.version != version:
+            raise Unavailable
         self.store.finish(number)
+        self.store.allow_undo(number, self.user, token, self.now, self.now + UNDO_SECONDS)
         self.tickets.change_status(number, Status.CLOSED, self.now, dialog.responder)
+        return dialog
+
+    def undo(self, number: int, token: int, version: int) -> Dialog:
+        case = self.tickets.get(number)
+        if case.status != Status.CLOSED or not case.assigned or self.for_ticket(number):
+            raise Unavailable
+        dialog = Dialog(number, case.person, case.assigned, version)
+        dialog.peer(self.user)
+        if not self.store.consume_undo(number, self.user, token, self.now):
+            raise Unavailable
+        self.store.start(dialog)
+        self.tickets.change_status(number, Status.WORKING, self.now, dialog.responder)
         return dialog

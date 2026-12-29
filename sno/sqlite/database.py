@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS role_links(
 CREATE TABLE IF NOT EXISTS role_requests(
     id INTEGER PRIMARY KEY AUTOINCREMENT, person INTEGER NOT NULL UNIQUE,
     token TEXT NOT NULL REFERENCES role_links ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS old_keyboards(
+    person INTEGER PRIMARY KEY REFERENCES people ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS command_scopes(
     person INTEGER PRIMARY KEY REFERENCES people ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS topics(
@@ -58,11 +60,10 @@ CREATE TABLE IF NOT EXISTS cases(
     topic TEXT NOT NULL, alias TEXT NOT NULL, status TEXT NOT NULL,
     created INTEGER NOT NULL, updated INTEGER NOT NULL, assigned INTEGER);
 CREATE INDEX IF NOT EXISTS cases_person ON cases(person,updated);
-CREATE TABLE IF NOT EXISTS dialogs(
-    ticket INTEGER PRIMARY KEY REFERENCES cases,
-    student INTEGER UNIQUE NOT NULL REFERENCES people,
-    responder INTEGER UNIQUE NOT NULL REFERENCES people,
-    CHECK(student<>responder));
+CREATE TABLE IF NOT EXISTS dialog_undo(
+    ticket INTEGER PRIMARY KEY REFERENCES cases ON DELETE CASCADE,
+    actor INTEGER NOT NULL, token INTEGER NOT NULL, expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS dialog_undo_expiry ON dialog_undo(expires);
 CREATE TABLE IF NOT EXISTS invitations(
     member INTEGER PRIMARY KEY, ticket INTEGER NOT NULL REFERENCES cases ON DELETE CASCADE,
     expires INTEGER NOT NULL);
@@ -195,6 +196,29 @@ def initialize_topics(db):
     db.executemany("INSERT INTO topics(title) VALUES (?)", ((title,) for title in missing[:available]))
 
 
+def initialize_dialogs(db):
+    # Old installations enforced one ticket per person with two UNIQUE constraints.
+    single = any(row["unique"] for row in db.execute("PRAGMA index_list(dialogs)"))
+    if single:
+        db.execute("ALTER TABLE dialogs RENAME TO single_dialogs")
+    db.execute("""CREATE TABLE IF NOT EXISTS dialogs(
+        ticket INTEGER PRIMARY KEY REFERENCES cases,
+        student INTEGER NOT NULL REFERENCES people,
+        responder INTEGER NOT NULL REFERENCES people,
+        CHECK(student<>responder))""")
+    if single:
+        db.execute("""INSERT INTO dialogs(ticket,student,responder)
+                      SELECT ticket,student,responder FROM single_dialogs""")
+        db.execute("DROP TABLE single_dialogs")
+        db.execute("""INSERT OR IGNORE INTO old_keyboards
+                      SELECT student FROM dialogs UNION SELECT responder FROM dialogs""")
+    # Keep the three original columns readable by the previous image during a deployment rollback.
+    db.execute("""CREATE TABLE IF NOT EXISTS dialog_versions(
+        ticket INTEGER PRIMARY KEY REFERENCES dialogs ON DELETE CASCADE, version INTEGER NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS dialogs_student ON dialogs(student)")
+    db.execute("CREATE INDEX IF NOT EXISTS dialogs_responder ON dialogs(responder)")
+
+
 def initialize(db, bot_id, team_id):
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
@@ -204,6 +228,7 @@ def initialize(db, bot_id, team_id):
             db.execute("INSERT OR IGNORE INTO meta VALUES (?,?)", (key, str(value)))
             if setting(db, key) != str(value):
                 raise ValueError(f"Database belongs to a different {key}")
+        initialize_dialogs(db)
         initialize_history(db)
         initialize_topics(db)
         if any(column["name"] == "topic" for column in db.execute("PRAGMA table_info(posts)")):

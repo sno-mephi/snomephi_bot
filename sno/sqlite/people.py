@@ -62,6 +62,14 @@ class People:
             (SELECT count(*) FROM queue WHERE status='failed' AND post IS NULL)""").fetchone()
         return (*totals, setting(self.db, "backup"))
 
+    def guard_other_dialog(self, user: int, ticket: int):
+        # A reply after an unrelated incoming ticket must go through review.
+        row = self.db.execute("SELECT state FROM people WHERE id=?", (user,)).fetchone()
+        if row and row["state"].startswith("live:"):
+            current = int(row["state"].split(":")[1])
+            if current != ticket:
+                self.save_state(user, f"live:{current}:0")
+
     def in_dialog(self, user, ticket, now):
         row = self.db.execute("SELECT state FROM people WHERE id=?", (user,)).fetchone()
         prefix = f"live:{ticket}:"

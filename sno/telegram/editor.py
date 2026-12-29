@@ -1,7 +1,7 @@
 import datetime as dt
 import os
 
-from sno.application.access import Role
+from sno.application.access import Role, describe_roles
 from sno.application.publishing import Editorial
 from sno.domain import TOPIC_LIMIT, AccessDenied, Post, Unavailable
 from sno.legacy import bridge
@@ -34,22 +34,29 @@ def admin_menu(ctx: Context):
     if not ctx.access.roles:
         raise AccessDenied
     rows = []
-    text = "Редакция СНО"
+    roles = "Владелец" if ctx.access.allows(Role.OWNER) else describe_roles(ctx.access.roles)
+    text = f"Управление СНО\nПрава · {roles}"
     if ctx.access.allows(Role.ADMIN):
-        rows.append([("👥 Команда", "team")])
+        rows.append([("👥 Команда и права", "team")])
         text += dashboard(ctx)
+    else:
+        text += f"\n\nЗа доступом к управлению командой обратитесь к владельцу {ctx.contact}."
+    if ctx.access.allows(Role.MODERATOR):
+        rows.append([("💬 Диалоги", "chats"), ("Очередь", "inbox")])
     if ctx.access.allows(Role.AUTHOR):
         rows.append([("✍️ Создать пост", "newpost"), ("Публикации", "posts")])
         rows.append([("Мои черновики", "drafts")])
     if ctx.access.allows(Role.EDITOR):
-        rows.append([(f"🕒 Отложенные · {ctx.posts.scheduled_count(ctx.user)}", "scheduled")])
-        rows.append([(f"На проверке · {ctx.posts.review_count(ctx.user)}", "reviews")])
+        rows.append(
+            [
+                (f"🕒 Отложенные · {ctx.posts.scheduled_count(ctx.user)}", "scheduled"),
+                (f"На проверке · {ctx.posts.review_count(ctx.user)}", "reviews"),
+            ]
+        )
     if ctx.access.allows(Role.ANALYST):
         rows.append([("📊 Статистика", "stats")])
     if ctx.access.allows(Role.ADMIN):
         rows.append([("Добавить тему", "addtopic")])
-    elif ctx.access.allows(Role.MODERATOR):
-        text += "\n\nВ группе СНО откройте /inbox или нажмите «💬 Ответить» под вопросом."
     if ctx.access.allows(Role.OWNER) and setting(ctx.people.db, "migration_time"):
         db = ctx.people.db
         if bridge.available(db, ctx.now):
@@ -147,7 +154,7 @@ def publication_list(ctx: Context, page: int = 0):
         *rows,
         nav,
         [("✍️ Создать пост", "newpost", "success")],
-        [("‹ Редакция", "admin")],
+        [("‹ Управление", "admin")],
     )
 
 
@@ -170,7 +177,7 @@ def draft_list(ctx: Context, page: int):
         *rows,
         nav,
         [("✍️ Создать пост", "newpost")],
-        [("‹ Редакция", "admin")],
+        [("‹ Управление", "admin")],
     )
 
 
@@ -365,7 +372,7 @@ def publish(ctx: Context, num: int, due: int):
         return ctx.say(
             f"🕒 Пост №{num} запланирован на {stamp(due)} МСК.",
             [("Открыть пост", f"post:{num}"), ("Отложенные", "scheduled")],
-            [("‹ Редакция", "admin")],
+            [("‹ Управление", "admin")],
         )
     count = publish_due(ctx.posts, ctx.outbox, ctx.now, immediate_id=num, actor=ctx.user)
     ctx.say(
@@ -385,7 +392,7 @@ def admin_text(ctx: Context, action, num, payload, file, position=0):
         if any(option["title"].strip().casefold() == text.casefold() for option in options):
             return ctx.say("Такая тема уже есть. Введите другое название.", [("Отменить", "admin")])
         if len(options) >= TOPIC_LIMIT:
-            return ctx.say(f"Достигнут лимит в {TOPIC_LIMIT} тем.", [("‹ Редакция", "admin")])
+            return ctx.say(f"Достигнут лимит в {TOPIC_LIMIT} тем.", [("‹ Управление", "admin")])
         ctx.people.add_topic(text)
         return admin_menu(ctx)
     if action == "newpost":
@@ -462,7 +469,7 @@ def review_action(ctx: Context, action: str, num: int, revision: int = 0):
             "Посты на проверке" if posts else "Новых постов на проверке нет.",
             *rows,
             nav,
-            [("‹ Редакция", "admin")],
+            [("‹ Управление", "admin")],
         )
     if action == "review":
         post = editorial.review(num, revision)

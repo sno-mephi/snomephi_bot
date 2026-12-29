@@ -800,7 +800,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.calls("sendDocument"), [])
 
     async def test_missing_screen_recreates_and_noop_is_silent(self):
-        await self.update("/start")
+        await self.update("/menu")
         await self.flush()
         await self.update(":home", source=201)
         await self.flush()
@@ -901,7 +901,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM entries WHERE payload LIKE '%Секретный%'"))
         await self.update("/chat", ADMIN)
         await self.update("/end")
-        await self.update(self.button("finish:"))
+        self.assertIn("закрыто", self.screen()["text"])
         self.assertFalse(self.one("SELECT 1 FROM dialogs"))
         self.assertEqual(self.one("SELECT status FROM cases")[0], "closed")
         await self.update("Новый вопрос", ADMIN)
@@ -940,6 +940,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.open_chat()
         message = self.one("SELECT message FROM queue WHERE chat=? AND ticket=1", STUDENT)[0]
         await self.update("Первый ответ", ref=message)
+        await self.update(self.button("release:"))
         await self.update("Второй ответ")
         self.assertEqual(self.one("SELECT count(*) FROM entries WHERE side='student' AND draft=0")[0], 3)
         self.db.execute("UPDATE people SET state='live:1:1' WHERE id=?", (STUDENT,))
@@ -948,7 +949,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.one("SELECT 1 FROM entries WHERE draft=0 AND payload LIKE '%После паузы%'"))
         await self.update("/chat")
         await self.update("/menu")
-        self.assertIn("на паузе", self.screen()["text"])
+        self.assertIn("Открыто обращение №1", self.screen()["text"])
         await self.update("Не пересылать")
         self.assertFalse(self.one("SELECT 1 FROM entries WHERE draft=0 AND payload LIKE '%Не пересылать%'"))
 
@@ -1085,7 +1086,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
     async def test_unjoined_student_can_confirm_without_retyping(self):
         await self.open_chat()
-        await self.update("Уточнение до входа")
+        message = self.one("SELECT message FROM queue WHERE chat=? AND ticket=1", STUDENT)[0]
+        await self.update("Уточнение до входа", ref=message)
         old = self.button("release:")
         await self.update(DOC)
         await self.update(old)
@@ -1111,6 +1113,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_optional_name_on_welcome_without_registration(self):
         await self.update("/start")
         self.assertIn("ФИО", self.screen()["text"])
+        self.assertNotIn("Demo Example", self.screen()["text"])
+        await self.update(self.button("account"))
         self.assertIn("Demo Example @demo_user", self.screen()["text"])
         await self.update(self.button("name"))
         await self.update("Петров Пётр Сергеевич")
@@ -1129,39 +1133,173 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update("Вопрос без регистрации", 33)
         self.assertIn("Вопрос без регистрации", self.screen(33)["text"])
 
-    async def test_live_keyboard_pause_resume_and_close(self):
+    async def test_close_is_immediate_and_reversible_even_after_help_or_restart(self):
         await self.open_chat()
         await self.update(":resume:1")
         await self.flush()
-        for person in (STUDENT, ADMIN):
-            panel = self.screen(person)
-            self.assertTrue(panel["reply_markup"]["is_persistent"])
-            self.assertEqual(
-                [b["text"] for b in panel["reply_markup"]["keyboard"][0]], ["⏸ Пауза", "Завершить диалог"]
-            )
-        await self.update("⏸ Пауза", ADMIN, source=305)
-        self.assertEqual(self.screen(ADMIN)["reply_markup"]["keyboard"][0][0]["text"], "▶ Продолжить")
-        await self.flush()
-        await self.update("▶ Продолжить", ADMIN, source=306)
-        await self.flush()
-        await self.update("Завершить диалог", ADMIN, source=307)
-        await self.flush()
+        close = self.button("end:")
+        await self.update(close)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertIn("30 секунд", self.screen()["text"])
+        undo = self.button("undo:")
+        await self.update("/help")
+        self.assertEqual(self.button("undo:"), undo)
+        self.receiver = Receiver(self.db, TEAM, {ADMIN}, "demo")
+        await self.update(undo, ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        await self.update(undo)
+        self.assertEqual(self.one("SELECT status FROM cases")[0], "working")
+        self.assertFalse(self.one("SELECT 1 FROM people WHERE state LIKE 'live:%'"))
+        await self.update(close)
         self.assertTrue(self.one("SELECT 1 FROM dialogs"))
-        await self.update(self.button("resume", ADMIN), ADMIN)
-        await self.flush()
-        self.assertTrue(self.screen(ADMIN)["reply_markup"]["is_persistent"])
         await self.update("Завершить диалог")
-        await self.flush()
-        await self.update(self.button("finish"))
-        await self.flush()
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        latest = self.button("undo:")
+        await self.update(undo)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.db.execute("UPDATE dialog_undo SET expires=0")
+        await self.update(latest)
         self.assertFalse(self.one("SELECT 1 FROM dialogs"))
         self.assertEqual(self.one("SELECT count(*) FROM entries")[0], 1)
-        self.assertEqual(self.screen()["reply_markup"], {"remove_keyboard": True})
-        peer = self.one("SELECT payload FROM queue WHERE chat=? AND ticket=1 ORDER BY id DESC", ADMIN)
-        self.assertTrue(json.loads(peer["payload"])["reply_markup"]["remove_keyboard"])
-        for call in self.api.calls("editMessageText"):
-            self.assertNotIn("keyboard", call.get("reply_markup", {}))
-            self.assertNotIn("remove_keyboard", call.get("reply_markup", {}))
+        self.assertEqual(
+            tuple(self.one("SELECT actor,detail FROM audit_events WHERE action='ticket_reopen'")),
+            (None, "Автор обращения"),
+        )
+        await self.flush()
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE status='failed'"))
+
+    async def test_menu_sequence_and_no_accidental_forwarding(self):
+        await self.open_chat()
+        await self.update("/menu", ADMIN)
+        await self.update("Другая тема", ADMIN)
+        self.assertIn("Проверьте вопрос", self.screen(ADMIN)["text"])
+        self.assertFalse(self.one("SELECT 1 FROM entries WHERE ticket=1 AND payload LIKE '%Другая тема%'"))
+        await self.update("/menu", ADMIN)
+        await self.update("/help", ADMIN)
+        self.assertIn("№1", self.screen(ADMIN)["text"])
+        self.assertEqual(self.button("team", ADMIN), ":team")
+        await self.update("/chat", ADMIN)
+        await self.update("⏸ Пауза", ADMIN)
+        self.assertEqual(self.button("resume", ADMIN), ":resume:1")
+        for cmd in (
+            "/menu",
+            "Завершить диалог",
+            "/menu",
+            "/chat",
+            "Завершить диалог",
+            "/start",
+            "/end",
+            "/help",
+        ):
+            await self.update(cmd, ADMIN)
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertIn("Помощь", self.screen(ADMIN)["text"])
+        self.assertEqual(self.one("SELECT count(*) FROM audit_events WHERE action='ticket_close'")[0], 1)
+        await self.update("/admin", ADMIN)
+        await self.update(self.button("team", ADMIN), ADMIN)
+        self.assertEqual(self.button_named("➕ Добавить участника", ADMIN), ":rolepick")
+
+    async def extra_dialog(self, student, number, moderator=ADMIN):
+        await self.update("/ask", student)
+        await self.update(f"Вопрос {number}", student)
+        await self.update(self.button("send:", student), student)
+        await self.flush()
+        await self.update("/inbox", moderator)
+        await self.update(self.button(f"thread:{number}", moderator), moderator)
+        await self.update(self.button("respond:", moderator), moderator)
+        await self.update(self.button("begin:", moderator), moderator)
+        await self.flush()
+
+    async def test_denied_navigation_never_leaves_invisible_live_input(self):
+        await self.open_chat()
+        for command in ("/team", "/stats", "/admin"):
+            await self.update("/chat")
+            await self.update(command)
+            self.assertIn("Недостаточно прав", self.screen()["text"])
+            self.assertEqual(self.one("SELECT state FROM people WHERE id=?", STUDENT)[0], "")
+        await self.update("Это не ответ")
+        self.assertIn("Проверьте вопрос", self.screen()["text"])
+        self.assertFalse(
+            self.one("SELECT 1 FROM queue WHERE chat=? AND payload LIKE '%Это не ответ%'", ADMIN)
+        )
+
+    async def test_multiple_dialogs_never_route_by_first_match(self):
+        await self.open_chat()
+        await self.extra_dialog(33, 2)
+        await self.update("/chat", ADMIN)
+        self.assertIn("Открытые диалоги", self.screen(ADMIN)["text"])
+        await self.update(self.button("dialog:1", ADMIN), ADMIN)
+        await self.update(self.button("resume:1", ADMIN), ADMIN)
+        await self.update("Первому", ADMIN)
+        self.assertTrue(
+            self.one("SELECT 1 FROM queue WHERE chat=? AND ticket=1 AND payload LIKE '%Первому%'", STUDENT)
+        )
+        await self.update(":resume:2", 33)
+        await self.update("Из второго", 33)
+        await self.flush()
+        self.assertEqual(self.one("SELECT state FROM people WHERE id=?", ADMIN)[0], "live:1:0")
+        await self.update("Чей ответ?", ADMIN)
+        self.assertTrue(self.button("release:1", ADMIN))
+        self.assertFalse(self.one("SELECT 1 FROM queue WHERE payload LIKE '%Чей ответ?%' AND chat<>?", ADMIN))
+        ref = self.one(
+            "SELECT message FROM queue WHERE chat=? AND ticket=2 AND payload LIKE '%Из второго%'", ADMIN
+        )[0]
+        await self.update("Цитата из второго", ADMIN, ref=ref)
+        self.assertIn("Не отправлено", self.screen(ADMIN)["text"])
+        await self.update("/menu", ADMIN)
+        await self.update("/end", ADMIN)
+        self.assertIn("Какое обращение", self.screen(ADMIN)["text"])
+        self.assertEqual(self.one("SELECT count(*) FROM dialogs")[0], 2)
+        await self.update(":resume:2", ADMIN)
+        await self.update("Второму", ADMIN)
+        self.assertTrue(
+            self.one("SELECT 1 FROM queue WHERE chat=33 AND ticket=2 AND payload LIKE '%Второму%'")
+        )
+        await self.update("/end", ADMIN)
+        await self.update("/end", ADMIN)
+        self.assertEqual(self.one("SELECT ticket FROM dialogs")[0], 1)
+        await self.update(":resume:1", 33)
+        self.assertFalse(self.one("SELECT 1 FROM people WHERE id=33 AND state LIKE 'live:%'"))
+        await self.update("/inbox", 33)
+        self.assertIn("Недостаточно прав", self.screen(33)["text"])
+
+    async def test_upgrade_active_dialog_and_repeat_initialization(self):
+        await self.open_chat()
+        self.db.execute("DROP TABLE dialog_versions")
+        self.db.execute("DROP TABLE dialogs")
+        self.db.execute(
+            "CREATE TABLE dialogs(ticket INTEGER PRIMARY KEY,student INTEGER UNIQUE,responder INTEGER UNIQUE)"
+        )
+        self.db.execute("INSERT INTO dialogs VALUES(1,?,?)", (STUDENT, ADMIN))
+        for _ in range(2):
+            initialize(self.db, 999, TEAM)
+        self.assertEqual(tuple(self.one("SELECT * FROM dialogs")), (1, STUDENT, ADMIN))
+        self.assertTrue(self.one("SELECT state FROM people WHERE id=?", ADMIN)[0].startswith("live:1:"))
+        await self.extra_dialog(STUDENT, 2)
+        self.assertEqual(self.one("SELECT count(*) FROM dialogs")[0], 2)
+        self.assertFalse(self.one("PRAGMA foreign_key_check"))
+        await self.update("/menu")
+        self.assertTrue(self.button("chats"))
+        await self.update(":end:1")
+        self.assertEqual(self.one("SELECT ticket FROM dialogs")[0], 2)
+
+    async def test_revoke_requeues_all_dialogs_and_invalidates_undo(self):
+        await self.grant(33, Role.MODERATOR)
+        for ticket in (1, 2, 3):
+            await self.extra_dialog(40 + ticket, ticket, 33)
+        await self.update("/end", 33)
+        undo = self.button("undo:", 33)
+        await self.update(":dialog:1", 33)
+        queued = self.one("SELECT max(id) FROM queue WHERE chat=33 AND method='screen'")[0]
+        await self.revoke(33)
+        await self.update(undo, 33)
+        await self.flush()
+        self.assertFalse(self.one("SELECT 1 FROM dialogs"))
+        self.assertEqual(
+            self.one("SELECT count(*) FROM cases WHERE status='open' AND assigned IS NULL")[0], 2
+        )
+        self.assertFalse(self.one("SELECT 1 FROM dialog_undo"))
+        self.assertEqual(self.one("SELECT status FROM queue WHERE id=?", queued)[0], "skipped")
 
     async def test_native_video_notes_stickers_gif_and_live_photo(self):
         await self.open_chat()
@@ -1304,7 +1442,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update("/start")
         await self.update("/start", ADMIN)
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(None), ["ask", "my", "week", "news", "subscriptions", "name"])
+        self.assertEqual(
+            self.scoped(None), ["menu", "help", "ask", "my", "week", "news", "subscriptions", "name"]
+        )
         self.assertEqual(self.scoped(TEAM), ["inbox"])
         self.assertIsNone(self.scoped(STUDENT))
         self.assertEqual(self.scoped(ADMIN)[-4:], ["admin", "post", "drafts", "stats"])
@@ -1325,23 +1465,23 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_commands_follow_both_sides_and_clear_after_finish(self):
         await self.open_chat()
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(STUDENT), ["chat", "end", "menu"])
-        self.assertEqual(self.scoped(ADMIN), ["pause", "end", "menu"])
+        self.assertEqual(self.scoped(STUDENT), ["chat", "end", "menu", "help"])
+        self.assertEqual(self.scoped(ADMIN), ["end", "chat", "menu", "help", "team", "admin", "stats"])
         await self.update("/chat")
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(STUDENT), ["pause", "end", "menu"])
+        self.assertEqual(self.scoped(STUDENT), ["end", "chat", "menu", "help"])
         count = len(self.api.calls("setMyCommands"))
         await self.update("Реплика")
         await self.menus.sync(self.api, now())
         self.assertEqual(len(self.api.calls("setMyCommands")), count)
         await self.update("/pause", ADMIN)
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(ADMIN), ["chat", "end", "menu"])
-        self.assertEqual(self.scoped(STUDENT), ["pause", "end", "menu"])
+        self.assertEqual(self.scoped(ADMIN), ["chat", "end", "menu", "help", "team", "admin", "stats"])
+        self.assertEqual(self.scoped(STUDENT), ["end", "chat", "menu", "help"])
         await self.menus.sync(self.api, now() + 1801)
-        self.assertEqual(self.scoped(STUDENT), ["chat", "end", "menu"])
+        self.assertEqual(self.scoped(STUDENT), ["chat", "end", "menu", "help"])
         await self.update("/end")
-        await self.update(self.button("finish:"))
+        self.assertIn("закрыто", self.screen()["text"])
         await self.menus.sync(self.api, now() + 1802)
         self.assertEqual(self.scoped(STUDENT), [])
         self.assertIn("admin", self.scoped(ADMIN))
@@ -1351,10 +1491,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_question_commands_preview_preserves_files_and_exits_without_sending(self):
         await self.update("/ask")
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(STUDENT), ["cancel"])
+        self.assertEqual(self.scoped(STUDENT), ["cancel", "menu", "help"])
         await self.update(DOC)
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(STUDENT), ["preview", "cancel"])
+        self.assertEqual(self.scoped(STUDENT), ["preview", "cancel", "menu", "help"])
         await self.update(":refile:1:1")
         await self.update("/preview")
         self.assertIn("project.pdf", self.screen()["text"])
@@ -1368,10 +1508,12 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_editor_commands_and_filtered_drafts(self):
         await self.update("/post", ADMIN)
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(ADMIN), ["drafts", "cancel"])
+        self.assertEqual(self.scoped(ADMIN), ["drafts", "cancel", "menu", "help", "team", "admin", "stats"])
         await self.update("Черновик", ADMIN)
         await self.menus.sync(self.api, now())
-        self.assertEqual(self.scoped(ADMIN), ["preview", "drafts", "cancel"])
+        self.assertEqual(
+            self.scoped(ADMIN), ["preview", "drafts", "cancel", "menu", "help", "team", "admin", "stats"]
+        )
         await self.update("/preview", ADMIN)
         self.assertEqual(self.screen(ADMIN)["text"], "Черновик")
         await self.update(":post:1", ADMIN)
@@ -1727,8 +1869,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.update(":hidename")
         await self.open_chat()
         await self.update(":export:1")
-        await self.update(":end:1")
-        await self.update(":finish:1")
+        await self.update("/menu")
+        await self.update(self.button("end:1:"))
         self.assertEqual(tuple(self.one("SELECT alias,status FROM cases")), ("", "closed"))
         row = self.one("SELECT actor,detail FROM audit_events WHERE action='ticket_close' AND target=1")
         self.assertEqual(tuple(row), (None, "Автор обращения"))
@@ -1901,8 +2043,9 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.versions())
         self.assertEqual(self.receiver.directory.member(33).roles, Role.EDITOR | Role.MODERATOR)
         await self.update("/start")
-        self.assertIn("Иванов Иван Иванович", self.screen()["text"])
         self.assertTrue(self.button("mine"))
+        await self.update(self.button("account"))
+        self.assertIn("Иванов Иван Иванович", self.screen()["text"])
         await self.update("/migrate", ADMIN)
         self.assertTrue(migrated(self.db))
         self.assertEqual(self.one("SELECT count(*) FROM people")[0], 3)
@@ -2304,7 +2447,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stats", self.scoped(person))
         self.assertNotIn("post", self.scoped(person))
         await self.update("/admin", person)
-        self.assertIn("inbox", self.screen(person)["text"])
+        self.assertEqual(self.button("inbox", person), ":inbox")
         self.assertNotIn("newpost", str(self.screen(person)))
         await self.revoke(person)
         await self.menus.sync(self.api, now())

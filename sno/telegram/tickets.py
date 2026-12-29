@@ -1,8 +1,10 @@
+from sno.application.access import Role
 from sno.domain import Unavailable
 from sno.presentation import stamp
 from sno.telegram.contacts import contact_case, contact_link
 from sno.telegram.context import HOME, Context, queue
 from sno.telegram.dialogs import (
+    close_button,
     controls,
     ended,
     ensure_group_reply,
@@ -78,11 +80,11 @@ def show_case(ctx: Context, num):
     if case.status == "draft":
         return draft(ctx, num)
     ctx.state_to()
-    if ctx.conversations.for_ticket(num):
+    if dialog := ctx.conversations.for_ticket(num):
         return ctx.say(
             f"№{num} · {case.topic}",
             [("💬 Продолжить диалог", f"resume:{num}")],
-            [("История", f"thread:{num}")],
+            [("История", f"thread:{num}"), close_button(dialog)],
             HOME,
         )
     failure = ctx.outbox.failed(num, ctx.team)
@@ -111,11 +113,23 @@ def team_reply(ctx: Context, num, payload, file, message_id):
 
 
 def inbox(ctx: Context, page=0):
+    ctx.access.require(Role.MODERATOR)
     cases = ctx.staff.inbox(page)
     rows = [[(f"№{c.id} · {c.topic} · {STATUS[c.status]}", f"thread:{c.id}")] for c in cases[:8]]
+    nav = []
+    if page:
+        nav.append(("‹ Назад", f"inbox:{page - 1}"))
     if len(cases) > 8:
-        rows.append([("Далее", f"inbox:{page + 1}")])
-    ctx.say("Обращения без ответа · сначала самые ранние" if cases else "Открытых обращений нет.", *rows)
+        nav.append(("Далее ›", f"inbox:{page + 1}"))
+    if ctx.private:
+        ctx.state_to()
+    ctx.say(
+        "Открытые обращения · сначала самые ранние" if cases else "Открытых обращений нет.",
+        *rows,
+        nav,
+        [("‹ Управление", "admin")] if ctx.private else [],
+        moderator_only=True,
+    )
 
 
 def team_action(ctx: Context, action, num):

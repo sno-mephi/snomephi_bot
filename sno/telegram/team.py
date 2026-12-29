@@ -73,13 +73,13 @@ def directory(ctx: Context, page=0):
         name = short(member.name, 24)
         rows.append([(f"{name} · {labels(member.roles)}", f"member:{member.person}")])
     ctx.say(
-        "👥 Команда СНО\n\nВыберите сотрудника, чтобы изменить права. Владелец назначается в настройках.",
-        [("➕ Выбрать в Telegram", "rolepick")],
+        "👥 Команда и права\n\nВыберите сотрудника, чтобы изменить права. Назначать администраторов и аудиторов может только владелец.",
+        [("➕ Добавить участника", "rolepick")],
         [("🔗 Пригласить по ссылке", "links")],
         [(f"Заявки · {ctx.directory.pending()}", "requests")] if ctx.access.allows(Role.OWNER) else [],
         *rows,
         pagination("team", page, members),
-        [("Журнал изменений", "audit"), ("‹ Редакция", "admin")],
+        [("Журнал изменений", "audit"), ("‹ Управление", "admin")],
     )
 
 
@@ -167,7 +167,7 @@ def changed(ctx: Context, member: Member, selected: Role):
             ctx.outbox,
             member.person,
             f"Ваши права в СНО изменились. Сейчас · {labels(selected)}.",
-            [[("Открыть редакцию", "admin")]] if selected else [HOME],
+            [[("Управление СНО", "admin")]] if selected else [HOME],
         )
 
 

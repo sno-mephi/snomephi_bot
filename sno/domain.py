@@ -67,6 +67,7 @@ class Dialog:
     ticket: int
     student: int
     responder: int
+    version: int = 0
 
     def peer(self, user: int) -> int:
         if user == self.student:

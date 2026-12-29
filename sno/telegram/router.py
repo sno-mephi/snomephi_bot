@@ -9,7 +9,7 @@ from sno.telegram.context import HOME, Context, link_rows
 from sno.telegram.drafts import change, draft, draft_action
 from sno.telegram.editor import admin_action, admin_text, service
 from sno.telegram.history import navigate
-from sno.telegram.menus import about, feed, menu, subscriptions, topics
+from sno.telegram.menus import about, account, feed, help_menu, menu, subscriptions, topics
 from sno.telegram.signatures import (
     choose_signature,
     name_prompt,
@@ -18,6 +18,7 @@ from sno.telegram.signatures import (
 )
 from sno.telegram.tickets import (
     SUBJECTS,
+    inbox,
     mine,
     show_case,
     submit,
@@ -45,6 +46,20 @@ def callback(ctx: Context, data):
         return team_action(ctx, action, num)
     if not ctx.private:
         return
+    if action == "inbox":
+        return inbox(ctx, num)
+    if action == "respond":
+        ctx.access.require(Role.MODERATOR)
+        ctx.conversations.invite(num)
+        return dialogs.chat(ctx, num)
+    if action in ("chats", "closing"):
+        return dialogs.choices(ctx, num, closing=action == "closing")
+    if action == "dialog":
+        return dialogs.detail(ctx, num)
+    if action == "undo":
+        return dialogs.undo(ctx, num, extra)
+    if action == "account":
+        return account(ctx)
     if action == "release":
         return dialogs.release(ctx, num, extra)
     if action == "begin":
@@ -52,10 +67,10 @@ def callback(ctx: Context, data):
         return dialogs.begin(ctx, num)
     if action == "resume":
         return dialogs.resume(ctx, num)
-    if action == "end":
-        return dialogs.confirm_end(ctx, num)
-    if action == "finish":
-        return dialogs.finish(ctx, num)
+    if action in ("end", "finish"):
+        if not num:
+            return dialogs.choices(ctx, closing=True)
+        return dialogs.finish(ctx, num, extra)
     if action == "home":
         return menu(ctx)
     if action == "name":
@@ -63,7 +78,7 @@ def callback(ctx: Context, data):
     if action in ("usename", "hidename"):
         ctx.people.sign_as(ctx.user, None if action == "usename" else "")
         ctx.notice("Подпись сохранена")
-        return menu(ctx)
+        return account(ctx)
     if action == "ask":
         ctx.state_to("ask")
         alias = signature(ctx) or "Без имени"
@@ -134,11 +149,8 @@ def preview_command(ctx: Context):
         ctx.access.require(Role.AUTHOR)
     if mode in ("newpost", "append", "ask"):
         return ctx.say("Сначала пришлите текст или файл.", [("Отменить", "home")])
-    if dialog := ctx.conversations.active():
-        return ctx.say(
-            "Сейчас открыт диалог. Предпросмотр доступен в черновике.",
-            [("К диалогу", f"resume:{dialog.ticket}")],
-        )
+    if ctx.conversations.page():
+        return ctx.say("Предпросмотр доступен в черновике.", [("К диалогам", "chats")], HOME)
     return menu(ctx)
 
 
@@ -146,11 +158,13 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
     text = payload.get("text", "").strip()
     if not ctx.state and text in (WEEK, SETTINGS, EDITOR, TIMER):
         return callback(ctx, {WEEK: "week", SETTINGS: "subs", EDITOR: "newpost", TIMER: "newpost"}[text])
-    if text in (dialogs.END, dialogs.PAUSE, dialogs.CONTINUE) and ctx.conversations.active():
+    if text in (dialogs.END, dialogs.PAUSE, dialogs.CONTINUE) and (
+        not ctx.state or ctx.state.startswith(("live:", "held:"))
+    ):
         if text == dialogs.END:
-            return dialogs.confirm_end(ctx, 0)
+            return dialogs.end_current(ctx)
         if text == dialogs.PAUSE:
-            return dialogs.pause(ctx)
+            return menu(ctx)
         return dialogs.chat(ctx)
     command = text.split(maxsplit=1)[0].split("@")[0] if text else ""
     if command == "/start" and (match := re.fullmatch(r"/start(?:@\w+)? role_([A-Za-z0-9_-]{24})", text)):
@@ -168,21 +182,22 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         ctx.conversations.invite(number)
         return dialogs.chat(ctx, number)
     if command == "/inbox":
-        ctx.access.require(Role.MODERATOR)
-        return ctx.say("Откройте /inbox в группе СНО.", HOME)
+        return inbox(ctx)
+    if command == "/help":
+        return help_menu(ctx)
+    if command == "/start":
+        return menu(ctx, welcome=True)
     if command == "/chat":
         return dialogs.chat(ctx)
     if command == "/pause":
-        return dialogs.pause(ctx)
+        return menu(ctx)
     if command == "/end":
-        return dialogs.confirm_end(ctx, 0)
+        return dialogs.end_current(ctx)
     if command == "/preview":
         return preview_command(ctx)
     if command == "/cancel" and ctx.state.startswith("reportpick:"):
         return reports.picker_text(ctx, cancel=True)
     commands = {
-        "/start": "home",
-        "/help": "home",
         "/cancel": "home",
         "/menu": "home",
         "/ask": "ask",
@@ -212,7 +227,7 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
         return reports.picker_text(ctx)
     if action == "rollback":
         ctx.state_to()
-        return ctx.say("Возврат отменён.", [("К редакции", "admin")])
+        return ctx.say("Возврат отменён.", [("К управлению", "admin")])
     if action == "mute":
         return topics(ctx, page=int(position))
     if action in ("rolepick", "roles", "revoke", "invite"):
@@ -228,27 +243,24 @@ def private_message(ctx: Context, payload, file, album=False, reply=None):
             )
         if action == "name":
             ctx.people.sign_as(ctx.user, text)
-            return menu(ctx)
+            return account(ctx)
         return set_signature(ctx, int(number or 0), text)
-    if action == "live":
+    if action in ("live", "held"):
         if command.startswith("/"):
-            return ctx.say("Команда не отправлена. /end — завершить диалог, /menu — на паузу.")
+            return ctx.say("Команда не отправлена. /end — закрыть обращение, /menu — выйти в меню.")
         if reply and ctx.outbox.ticket_for_reply(ctx.chat, reply) != int(number):
             return ctx.say(
-                "Сообщение не отправлено. Ответьте на реплику из текущего диалога или напишите без цитаты."
+                f"Не отправлено. Сейчас выбран диалог №{number}. Выберите нужное обращение.",
+                [("Выбрать диалог", "chats")],
+                HOME,
             )
+        if action == "held":
+            return dialogs.hold(ctx, int(number), payload, file)
         return dialogs.relay(ctx, int(number), int(position), payload, file)
-    if action == "held":
-        return dialogs.hold(ctx, int(number), payload, file)
-    if not action:
-        active = ctx.conversations.active()
-        if active:
-            if reply and ctx.outbox.ticket_for_reply(ctx.chat, reply) == active.ticket:
-                dialogs.enter(ctx, active)
-                return dialogs.relay(ctx, active.ticket, ctx.now + 1800, payload, file)
-            return dialogs.hold(ctx, active.ticket, payload, file)
-        if reply and (ticket := ctx.outbox.ticket_for_reply(ctx.chat, reply)):
-            return draft(ctx, ticket, payload, file)
+    if not action and reply and (ticket := ctx.outbox.ticket_for_reply(ctx.chat, reply)):
+        if ctx.conversations.for_ticket(ticket):
+            return dialogs.hold(ctx, ticket, payload, file)
+        return draft(ctx, ticket, payload, file)
     if action in ("reword", "refile"):
         return change(ctx, action, int(number), int(position), payload, file, album)
     if action in ("addtopic", "newpost", "replace", "button", "when", "text", "media"):

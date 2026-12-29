@@ -10,7 +10,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
 from aiogram.types import CallbackQuery, Message, Update, User
 
 from sno.application.access import Access, Role
-from sno.application.dialogs import Busy, Conversations, OwnQuestion
+from sno.application.dialogs import Conversations, OwnQuestion
 from sno.application.tickets import StudentTickets, TeamTickets
 from sno.domain import AccessDenied, AlreadyAssigned, Unavailable
 from sno.sqlite.audit import activity
@@ -133,18 +133,16 @@ class Receiver:
             if ctx.private:
                 ctx.state = ctx.people.start(user, now)
                 activity(self.db, now, user)
-                if (
-                    setting(self.db, "migration") == "done"
-                    and self.db.execute("DELETE FROM old_keyboards WHERE person=?", (user,)).rowcount
-                ):
+                if self.db.execute("DELETE FROM old_keyboards WHERE person=?", (user,)).rowcount:
                     queue(
                         self.outbox,
                         user,
                         {
-                            "text": "Бот обновился. Команды доступны через меню Telegram.",
+                            "text": "Бот обновился. Кнопки диалога теперь под сообщением. Команды доступны через /menu.",
                             "reply_markup": {"remove_keyboard": True},
                         },
                     )
+            original_state = ctx.state
             self.db.execute("SAVEPOINT action")
             try:
                 yield ctx
@@ -153,9 +151,13 @@ class Receiver:
                 ctx.notice(str(exc))
             except AccessDenied:
                 self.db.execute("ROLLBACK TO action")
+                if ctx.private and not source and original_state.startswith("live:"):
+                    ctx.state_to()
                 ctx.deny()
             except Unavailable:
                 self.db.execute("ROLLBACK TO action")
+                if ctx.private and not source and original_state.startswith("live:"):
+                    ctx.state_to()
                 ctx.notice("Это действие уже недоступно." if source else DEAD)
             except AlreadyAssigned:
                 ctx.notice("Обращение уже взял другой участник команды.")
@@ -163,8 +165,6 @@ class Receiver:
                 ctx.notice(
                     "Это ваш вопрос. Для диалога нужен второй аккаунт. Можно проверить обычный ответ в группе."
                 )
-            except Busy:
-                ctx.notice("Один из участников уже в другом диалоге. Сначала завершите его через /chat.")
             self.db.execute("RELEASE action")
             self.acknowledge(update)
 
@@ -263,7 +263,7 @@ class Receiver:
                 file = self.files.save(payload["uid"], data)
             if not payload:
                 if ctx.state.startswith("live:"):
-                    ctx.say("Не отправлено. " + issue, [("Завершить диалог", "end")])
+                    ctx.say("Не отправлено. " + issue, [("К диалогу", "chats")])
                 else:
                     ctx.say(issue, HOME if ctx.private else [])
             elif ctx.private:

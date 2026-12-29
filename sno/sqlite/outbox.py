@@ -22,13 +22,15 @@ class Outbox:
             ((chat, method, data, post) for chat in recipients),
         )
 
-    def show(self, chat, body, after, source, *, history=None, profile=None):
+    def show(self, chat, body, after, source, *, history=None, profile=None, moderator_only=False):
         # A burst of attachments or taps needs just the last pending screen.
         self.db.execute(
             "UPDATE queue SET status='skipped' WHERE chat=? AND method='screen' AND status='ready'",
             (chat,),
         )
         screen = {"body": body, "after": after, "source": source}
+        if moderator_only:
+            screen["moderator_only"] = True
         if history is not None:
             screen["history"] = history
         if profile is not None:
